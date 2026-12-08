@@ -23,7 +23,7 @@ namespace Singularity.Sharing {
             builder.set_member_name ("subtitle").add_string_value (
                 _("A computer at %s wants to connect with Remote Desktop.").printf (peer));
             builder.set_member_name ("body").add_string_value (
-                _("Allow only people you know. You can stop sharing at any time from the top bar."));
+                _("Stop sharing from the top bar."));
             builder.set_member_name ("grant_label").add_string_value (_("Allow"));
             builder.set_member_name ("deny_label").add_string_value (_("Deny"));
             builder.set_member_name ("items");
