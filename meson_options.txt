@@ -1,2 +1,6 @@
 option('consent-helper', type: 'string', value: '',
   description: 'Program that asks the user to confirm incoming Remote Desktop connections; defaults to libexecdir/singularity-portal-consent')
+option('foundation_binary', type: 'string', value: '',
+  description: 'Install this Foundation build of the service')
+option('legacy_vala', type: 'boolean', value: false,
+  description: 'Build the legacy Vala implementation for comparison')

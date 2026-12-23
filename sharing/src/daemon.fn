@@ -1,0 +1,465 @@
+package main
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.fibers
+import sinty.sharinghost
+import sit
+import sit.gio as gio
+import std.format
+import std.io
+import std.text
+import texts
+
+struct daemonState {
+    config Config
+    media sharinghost.MediaServer
+    fingerprint String
+    files FileBackend
+    fileProblem String
+    fileActive bool
+    filesPassword String
+    hasRemotePassword bool
+    telling bool
+    quit bool
+    status i32
+}
+
+@threadlocal
+var daemon Option<daemonState> = .None
+
+fn changeDaemon(apply fn(&daemonState) void) void {
+    daemon.Edit(fn(&held Option<daemonState>) void capture(apply) {
+        const found = replace held with .None else { return }
+        var state = found
+        apply(&state)
+        held = .Some(state)
+    })
+}
+
+fn copyConfig() Config {
+    var path = ""
+    changeDaemon(fn(&state daemonState) void capture(&path) { path = text.Copy(state.config.SourcePath) })
+    if path == "" { NewConfig() } else { ConfigFromFile(path) }
+}
+
+fn mediaSharing() sharinghost.MediaServer {
+    var media = sharinghost.MediaServer { Program = "" StateDir = "" }
+    changeDaemon(fn(&state daemonState) void capture(&media) {
+        media = sharinghost.MediaServer { Program = text.Copy(state.media.Program) StateDir = text.Copy(state.media.StateDir) }
+    })
+    media
+}
+
+fn fileBackend() FileBackend {
+    var files FileBackend = .None
+    changeDaemon(fn(&state daemonState) void capture(&files) { files = state.files })
+    files
+}
+
+fn sambaCommand() String { copyConfig().GetString("FileSharing", "SambaCommand", "net") }
+
+fn pickFileBackend(config Config) FileBackend {
+    const choice = config.Backend("FileSharing")
+    if choice == "none" { return .None }
+    if choice == "samba" { return .Samba }
+    if choice == "webdav" { return .WebDav }
+    const command = config.GetString("FileSharing", "SambaCommand", "net")
+    if SharingSettings().GetString("file-sharing-protocol") == "samba" && SambaAvailable(command) { .Samba } else { .WebDav }
+}
+
+/// Tells the bus that the state changed, once for all the changes of a moment.
+fn tellChanged() void {
+    var first = false
+    changeDaemon(fn(&state daemonState) void capture(&first) {
+        first = !state.telling
+        state.telling = true
+    })
+    if !first { return }
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+        changeDaemon(fn(&state daemonState) void { state.telling = false })
+        match sinty.SessionBus() {
+            Some(bus): bus.Emit(sharingPath(), sharingInterface(), "Changed", sinty.VariantTuple0())
+            None: {}
+        }
+        false
+    })
+}
+
+/// Reads the passwords again after one was set or removed.
+fn ReloadPasswords() void {
+    const remotePassword = LookupSharingSecret(RemoteDesktopSecret())
+    const filesPassword = LookupSharingSecret(FileSharingSecret())
+    changeDaemon(fn(&state daemonState) void capture(remotePassword, filesPassword) {
+        state.hasRemotePassword = remotePassword != ""
+        state.filesPassword = text.Copy(filesPassword)
+    })
+    SetWebDavPassword(filesPassword)
+    tellChanged()
+}
+
+fn stopFiles(files FileBackend) void {
+    match files {
+        None: {}
+        WebDav: StopWebDav()
+        Samba: StopSamba(sambaCommand())
+    }
+}
+
+fn startFiles(files FileBackend, folders texts.List, readOnly bool, port u32, address String) Result<void, String> {
+    match files {
+        None: .Ok
+        Samba: StartSamba(sambaCommand(), folders, readOnly)
+        WebDav: {
+            var started Result<void, String> = .Ok
+            if WebDavPort() == 0 || WebDavPort() != port {
+                var password = ""
+                changeDaemon(fn(&state daemonState) void capture(&password) { password = text.Copy(state.filesPassword) })
+                const identity = LoadIdentity() else problem { return .Err(problem) }
+                started = StartWebDav($identity, folders, password, port, address)
+            } else {
+                SetWebDavFolders(folders)
+            }
+            SetWebDavReadOnly(readOnly)
+            started
+        }
+    }
+}
+
+fn noteFiles(active bool, problem String) void {
+    changeDaemon(fn(&state daemonState) void capture(active, problem) {
+        state.fileActive = active
+        state.fileProblem = text.Copy(problem)
+    })
+}
+
+/// Puts the settings into effect.
+fn ApplySettings() void {
+    const settings = SharingSettings()
+    const config = copyConfig()
+    SetRemoteDefaults(!settings.GetBoolean("remote-desktop-view-only"), settings.GetString("remote-desktop-screen"))
+    if settings.GetBoolean("remote-desktop-enabled") {
+        StartRemoteDesktop(settings.GetUint("remote-desktop-port"), config.GetString("RemoteDesktop", "ListenAddress", ""))
+    } else {
+        StopRemoteDesktop()
+    }
+    SetAnnouncedService(RemoteDesktopService(), RemoteListening(), RemotePort(), HostName(), texts.NewList())
+
+    const media = mediaSharing()
+    if media.Available() && settings.GetBoolean("media-sharing-enabled") {
+        media.Start(settings.GetStrv("media-folders"), MediaShareName())
+    } else {
+        media.Stop()
+    }
+
+    const wanted = pickFileBackend(config)
+    const current = fileBackend()
+    if current.Id() != "" && wanted.Id() != "" && current.Id() != wanted.Id() {
+        stopFiles(current)
+        changeDaemon(fn(&state daemonState) void capture(wanted) { state.files = wanted })
+        ReloadPasswords()
+    }
+    const files = fileBackend()
+    const folders = settings.GetStrv("shared-folders")
+    const port = settings.GetUint("file-sharing-port")
+    if files.Id() != "" && settings.GetBoolean("file-sharing-enabled") && folders.Len() > 0 {
+        const readOnly = settings.GetBoolean("file-sharing-read-only")
+        match startFiles(files, folders, readOnly, port, config.GetString("FileSharing", "ListenAddress", "")) {
+            Ok: noteFiles(true, "")
+            Err(problem): {
+                noteFiles(false, problem)
+                stopFiles(files)
+            }
+        }
+    } else {
+        stopFiles(files)
+        noteFiles(false, "")
+    }
+    var active = false
+    changeDaemon(fn(&state daemonState) void capture(&active) { active = state.fileActive })
+    var records = texts.NewList()
+    records.Append("path=/")
+    SetAnnouncedService(FileSharingService(), active && files.Id() == "webdav", port, HostName(), records)
+    tellChanged()
+}
+
+fn addText(&table sinty.VariantBuilder, key String, value String) void { table.AddEntry(key, sinty.VariantText(value)) }
+
+fn addFlag(&table sinty.VariantBuilder, key String, value bool) void { table.AddEntry(key, sinty.VariantBool(value)) }
+
+/// Describes everything that is shared, for the settings page and the top bar.
+fn SharingState() sinty.Variant {
+    var fileActive = false
+    var fileProblem = ""
+    var hasFilesPassword = false
+    var hasRemotePassword = false
+    var fingerprint = ""
+    changeDaemon(fn(&state daemonState) void capture(&fileActive, &fileProblem, &hasFilesPassword, &hasRemotePassword, &fingerprint) {
+        fileActive = state.fileActive
+        fileProblem = text.Copy(state.fileProblem)
+        hasFilesPassword = state.filesPassword != ""
+        hasRemotePassword = state.hasRemotePassword
+        fingerprint = text.Copy(state.fingerprint)
+    })
+    const files = fileBackend()
+    const media = mediaSharing()
+    var table = sinty.NewVariantBuilder("a{sv}")
+    addText(&table, "FileSharingBackend", files.Id())
+    addFlag(&table, "FileSharingActive", fileActive)
+    addText(&table, "FileSharingAddress", if fileActive { files.Address() } else { "" })
+    addText(&table, "FileSharingError", fileProblem)
+    addFlag(&table, "FileSharingHasPassword", hasFilesPassword)
+    addFlag(&table, "SambaAvailable", SambaAvailable(sambaCommand()))
+    addFlag(&table, "MediaSharingAvailable", media.Available())
+    addText(&table, "MediaSharingBackend", media.Backend())
+    addFlag(&table, "MediaSharingActive", media.Active())
+    addText(&table, "MediaSharingError", media.Error())
+    addFlag(&table, "RemoteDesktopAvailable", RemoteAvailable())
+    addFlag(&table, "RemoteDesktopActive", RemoteListening())
+    addText(&table, "RemoteDesktopProtocol", "vnc")
+    table.AddEntry("RemoteDesktopPort", sinty.VariantUint32(RemotePort()))
+    const address = "vnc://" + HostName() + ".local:" + format.U32(RemotePort())
+    addText(&table, "RemoteDesktopAddress", if RemoteListening() { address } else { "" })
+    addText(&table, "RemoteDesktopFingerprint", fingerprint)
+    addText(&table, "RemoteDesktopError", RemoteProblem())
+    addFlag(&table, "RemoteDesktopHasPassword", hasRemotePassword)
+    addText(&table, "RemoteDesktopScreen", DefaultScreen())
+    addText(&table, "RemoteDesktopKeyboard", KeyboardLayouts())
+    table.AddEntry("Screens", screensVariant())
+    addText(&table, "AnnounceBackend", AnnounceBackend())
+    table.AddEntry("Announced", sinty.VariantStrings(AnnouncedServices()))
+    addFlag(&table, "NetworkProfileHome", AnnounceHome())
+    addText(&table, "UserName", gio.GetUserName())
+    table.AddEntry("Sessions", sessionsVariant())
+    table.End()
+}
+
+fn screensVariant() sinty.Variant {
+    var list = sinty.NewVariantBuilder("a(ssiiiid)")
+    RemoteScreens().Each(fn(index i32, info ScreenInfo) void capture(&list) {
+        discard index
+        var entry = sinty.NewVariantBuilder("(ssiiiid)")
+        entry.Add(sinty.VariantText(info.Id))
+        entry.Add(sinty.VariantText(info.Label))
+        entry.Add(sinty.VariantInt32(info.X))
+        entry.Add(sinty.VariantInt32(info.Y))
+        entry.Add(sinty.VariantInt32(info.Width))
+        entry.Add(sinty.VariantInt32(info.Height))
+        entry.Add(sinty.VariantDouble(info.Scale))
+        list.Add(entry.End())
+    })
+    list.End()
+}
+
+fn sessionsVariant() sinty.Variant {
+    var list = sinty.NewVariantBuilder("a(ussbbx)")
+    ActiveSessions().Each(fn(index i32, info SessionInfo) void capture(&list) {
+        discard index
+        var entry = sinty.NewVariantBuilder("(ussbbx)")
+        entry.Add(sinty.VariantUint32(info.Id))
+        entry.Add(sinty.VariantText(info.Peer))
+        entry.Add(sinty.VariantText("vnc"))
+        entry.Add(sinty.VariantBool(info.Control))
+        entry.Add(sinty.VariantBool(info.Clipboard))
+        entry.Add(sinty.VariantInt64(info.Started))
+        list.Add(entry.End())
+    })
+    list.End()
+}
+
+fn sharingPath() String { "/dev/sinty/Sharing" }
+
+fn sharingInterface() String { "dev.sinty.Sharing1" }
+
+fn sharingXml() String {
+    "<node><interface name='dev.sinty.Sharing1'>" +
+        "<method name='GetState'><arg type='a{sv}' name='result' direction='out'/></method>" +
+        "<method name='SetPassword'><arg type='s' name='kind' direction='in'/><arg type='s' name='password' direction='in'/></method>" +
+        "<method name='ClearPassword'><arg type='s' name='kind' direction='in'/></method>" +
+        "<method name='StopSession'><arg type='u' name='id' direction='in'/></method>" +
+        "<method name='StopAllSessions'/>" +
+        "<method name='AcceptConnection'><arg type='h' name='socket' direction='in'/><arg type='s' name='peer' direction='in'/></method>" +
+        "<signal name='Changed'/>" +
+        "</interface></node>"
+}
+
+fn invalidArgument() String { "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code13" }
+
+fn notFound() String { "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code1" }
+
+fn notSupported() String { "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code15" }
+
+fn failedCall() String { "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code0" }
+
+fn finishCall(answer fn(Result<sinty.Variant, String>) void, result Result<void, String>) void {
+    match result {
+        Ok: {
+            ReloadPasswords()
+            answer(.Ok(sinty.VariantTuple0()))
+        }
+        Err(problem): answer(.Err(text.Copy(problem)))
+    }
+}
+
+fn answerSharing(call sinty.Invocation, parameters sinty.Variant) void {
+    const method = text.Copy(call.Method)
+    if method == "GetState" {
+        call.Return(sinty.VariantTuple1(SharingState()))
+        return
+    }
+    if method == "SetPassword" || method == "ClearPassword" {
+        const kind = parameters.At(0).Text()
+        const secret = if method == "SetPassword" { parameters.At(1).Text() } else { "" }
+        if !ValidSecretKind(kind) {
+            call.Fail(invalidArgument(), "unknown password kind")
+            return
+        }
+        if method == "SetPassword" && runeCount(secret) < 6 {
+            call.Fail(invalidArgument(), tr("Use at least 6 characters."))
+            return
+        }
+        const answer = call.DeferReply()
+        fibers.Start(fn() void capture($answer, $method, $kind, $secret) {
+            finishCall(answer, if method == "SetPassword" { StoreSharingSecret(kind, secret) } else { ClearSharingSecret(kind) })
+        })
+        return
+    }
+    if method == "StopSession" {
+        if !StopSession(parameters.At(0).Uint32()) {
+            call.Fail(notFound(), "no such session")
+            return
+        }
+        call.ReturnEmpty()
+        return
+    }
+    if method == "StopAllSessions" {
+        StopAllSessions()
+        call.ReturnEmpty()
+        return
+    }
+    if method == "AcceptConnection" {
+        acceptConnection(call, parameters)
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+fn runeCount(value String) i32 {
+    var count = 0
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        at += texts.RuneAt(value, at).Width
+        count += 1
+    }
+    count
+}
+
+fn acceptConnection(call sinty.Invocation, parameters sinty.Variant) void {
+    const place = parameters.At(0).Int()
+    const fd = sinty.TakeCallDescriptor(place)
+    if !SharingSettings().GetBoolean("remote-desktop-enabled") || !RemoteAvailable() {
+        if fd >= 0 { linux.CloseDescriptor(fd) }
+        call.Fail(notSupported(), "Remote Desktop is off")
+        return
+    }
+    if fd < 0 {
+        call.Fail(failedCall(), "cannot take the connection")
+        return
+    }
+    if !sharinghost.IsStreamSocket(fd) {
+        linux.CloseDescriptor(fd)
+        call.Fail(invalidArgument(), "not a stream socket")
+        return
+    }
+    const given = texts.TrimSpace(parameters.At(1).Text())
+    AdoptViewer(sharinghost.NewStream(fd), if given == "" { tr("a relayed connection") } else { given })
+    call.ReturnEmpty()
+}
+
+fn quitDaemon(status i32) void {
+    changeDaemon(fn(&state daemonState) void capture(status) {
+        state.quit = true
+        state.status = status
+    })
+}
+
+fn quitting() bool {
+    var quit = false
+    changeDaemon(fn(&state daemonState) void capture(&quit) { quit = state.quit })
+    quit
+}
+
+fn printProblem(problem String) void { discard io.WriteStderrText("singularity-sharing: " + problem + "\n") }
+
+/// Runs the service until it is told to stop.
+fn RunDaemon() i32 {
+    const identity = LoadIdentity() else problem {
+        printProblem(problem)
+        return 1
+    }
+    const fingerprint = text.Copy(identity.Fingerprint)
+    const config = NewConfig()
+    const files = pickFileBackend(config)
+    const media = NewMediaSharing(config)
+    const announcer = config.Backend("Announce")
+    var pending Option<daemonState> = .Some(daemonState {
+        config = config media = media fingerprint = fingerprint files = files fileProblem = "" fileActive = false filesPassword = ""
+        hasRemotePassword = false telling = false quit = false status = 0
+    })
+    daemon.Edit(fn(&held Option<daemonState>) void capture(&pending) { held = replace pending with .None })
+    PrepareRemoteDesktop($identity)
+    PrepareAnnouncements(announcer, fn() void { tellChanged() })
+    OnSessionsChanged(fn() void { tellChanged() })
+    OnScreensChanged(fn() void { tellChanged() })
+    mediaSharing().OnChanged(fn() void { tellChanged() })
+    discard SharingSettings().OnChanged("", fn(key String) void {
+        discard key
+        fibers.Start(fn() void { ApplySettings() })
+    })
+    const bus = sinty.SessionBus() else {
+        printProblem("another instance owns dev.sinty.Sharing")
+        return 0
+    }
+    const exported = bus.Export(sharingPath(), sharingXml(), sharingInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void { answerSharing(call, parameters) }) else problem {
+        printProblem(problem)
+        return 0
+    }
+    if !takeName(bus) {
+        loseName()
+    } else {
+        discard bus.OwnNameWith("dev.sinty.Sharing", 4, fn() void { loseName() })
+        fibers.Start(fn() void {
+            ReloadPasswords()
+            ApplySettings()
+        })
+    }
+    discard sit.UnixSignalAdd(sit.PriorityDefault(), 15, fn() bool {
+        quitDaemon(0)
+        false
+    })
+    discard sit.UnixSignalAdd(sit.PriorityDefault(), 2, fn() bool {
+        quitDaemon(0)
+        false
+    })
+    while !quitting() { discard sit.Iterate(true) }
+    discard exported
+    StopAnnouncements()
+    StopRemoteDesktop()
+    mediaSharing().Stop()
+    stopFiles(fileBackend())
+    0
+}
+
+/// Asks for the name of the service; false when another program has it.
+fn takeName(bus sinty.Bus) bool {
+    const reply = bus.CallSync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+        sinty.VariantTuple2(sinty.VariantText("dev.sinty.Sharing"), sinty.VariantUint32(4)), 5000) else { return false }
+    reply.At(0).Uint32() == 1
+}
+
+fn loseName() void {
+    printProblem("another instance owns dev.sinty.Sharing")
+    quitDaemon(0)
+}

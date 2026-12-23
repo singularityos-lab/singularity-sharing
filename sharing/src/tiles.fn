@@ -1,0 +1,126 @@
+package main
+
+import sinty.collections as col
+
+fn tileSize() i32 { 64 }
+
+struct tileSpan {
+    left i32
+    right i32
+    top i32
+    bottom i32
+}
+
+fn smaller(a i32, b i32) i32 { if a < b { a } else { b } }
+
+fn larger(a i32, b i32) i32 { if a > b { a } else { b } }
+
+/// The tiles of a picture that changed since a client last asked for them.
+struct DirtyTiles {
+    Width i32
+    Height i32
+    columns i32
+    rows i32
+    marks col.Vec<bool>
+
+    /// Marks every tile a rectangle touches.
+    fn Mark(&self, x i32, y i32, width i32, height i32) void {
+        const right = smaller(x + width, self.Width)
+        const bottom = smaller(y + height, self.Height)
+        if right <= 0 || bottom <= 0 || width <= 0 || height <= 0 return
+        const last = (right - 1) / tileSize()
+        const lowest = (bottom - 1) / tileSize()
+        var row = larger(y, 0) / tileSize()
+        while row <= lowest && row < self.rows {
+            var column = larger(x, 0) / tileSize()
+            while column <= last && column < self.columns {
+                self.marks.Put(row * self.columns + column, true)
+                column += 1
+            }
+            row += 1
+        }
+    }
+
+    fn MarkAll(&self) void {
+        var index = 0
+        while index < self.marks.Len() {
+            self.marks.Put(index, true)
+            index += 1
+        }
+    }
+
+    fn marked(self, index i32) bool {
+        var found = false
+        self.marks.Visit(index, fn(mark bool) void capture(&found) { found = mark })
+        found
+    }
+
+    /// Clears the marks and returns the parts of them inside a rectangle, four numbers each.
+    fn Take(&self, x i32, y i32, width i32, height i32) col.Vec<i32> {
+        var rects = col.NewVec<i32>()
+        const pictureWidth = self.Width
+        const pictureHeight = self.Height
+        self.takeSpans().Each(fn(index i32, span tileSpan) void capture(pictureWidth, pictureHeight, x, y, width, height, &rects) {
+            discard index
+            const left = larger(span.left * tileSize(), x)
+            const top = larger(span.top * tileSize(), y)
+            const right = smaller(smaller(span.right * tileSize(), pictureWidth), x + width)
+            const bottom = smaller(smaller(span.bottom * tileSize(), pictureHeight), y + height)
+            if right <= left || bottom <= top return
+            rects.Push(left)
+            rects.Push(top)
+            rects.Push(right - left)
+            rects.Push(bottom - top)
+        })
+        rects
+    }
+
+    fn takeSpans(&self) col.Vec<tileSpan> {
+        var spans = col.NewVec<tileSpan>()
+        var row = 0
+        while row < self.rows {
+            var column = 0
+            while column < self.columns {
+                const start = column
+                while column < self.columns && self.marked(row * self.columns + column) {
+                    self.marks.Put(row * self.columns + column, false)
+                    column += 1
+                }
+                if column == start {
+                    column += 1
+                } else {
+                    addSpan(&spans, start, column, row)
+                }
+            }
+            row += 1
+        }
+        spans
+    }
+}
+
+fn addSpan(&spans col.Vec<tileSpan>, left i32, right i32, row i32) void {
+    var merged = false
+    var index = 0
+    while index < spans.Len() && !merged {
+        spans.Edit(index, fn(&span tileSpan) void capture(left, right, row, &merged) {
+            if span.left != left || span.right != right || span.bottom != row return
+            span.bottom = row + 1
+            merged = true
+        })
+        index += 1
+    }
+    if !merged { spans.Push(tileSpan { left = left right = right top = row bottom = row + 1 }) }
+}
+
+/// Makes the clean tiles of a picture.
+fn NewDirtyTiles(width i32, height i32) DirtyTiles {
+    const columns = (width + tileSize() - 1) / tileSize()
+    const rows = (height + tileSize() - 1) / tileSize()
+    var marks = col.NewVec<bool>()
+    var index = 0
+    while index < larger(columns * rows, 1) {
+        marks.Push(false)
+        index += 1
+    }
+    DirtyTiles { Width = width Height = height columns = columns rows = rows marks = marks }
+}

@@ -1,0 +1,581 @@
+package main
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.sharinghost
+import sinty.values
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+struct uploadState {
+    target String
+    part String
+    fd i32
+    failed bool
+}
+
+struct davState {
+    server sharinghost.HttpServer
+    paths DavPaths
+    readOnly bool
+    password String
+    port u32
+    uploads col.Map<uploadState>
+}
+
+@threadlocal
+var dav Option<davState> = .None
+
+fn changeDav(apply fn(&davState) void) void {
+    dav.Edit(fn(&held Option<davState>) void capture(apply) {
+        const found = replace held with .None else { return }
+        var state = found
+        apply(&state)
+        held = .Some(state)
+    })
+}
+
+/// Shares the folders on an address, or on every address when it is empty.
+fn StartWebDav($identity own sharinghost.Credentials, folders texts.List, password String, port u32, address String) Result<void, String> {
+    StopWebDav()
+    const server = sharinghost.NewHttpServer(.Some(identity))
+    const fresh = davState {
+        server = server paths = NewDavPaths(folders) readOnly = true password = text.Copy(password) port = 0
+        uploads = col.NewMap<uploadState>()
+    }
+    var pending Option<davState> = .Some(fresh)
+    dav.Edit(fn(&held Option<davState>) void capture(&pending) { held = replace pending with .None })
+    server.SetAuthorization("Singularity File Sharing", fn(exchange sharinghost.Exchange) bool { davAllowed(exchange) })
+    server.OnStarted(fn(exchange sharinghost.Exchange) void { beginUpload(exchange) })
+    server.OnRequest(fn(exchange sharinghost.Exchange) void { answerDav(exchange) })
+    server.OnFinished(fn(exchange sharinghost.Exchange) void { endUpload(exchange) })
+    match server.Listen(address, port) {
+        Ok(taken): {
+            changeDav(fn(&state davState) void capture(taken) { state.port = taken })
+            .Ok
+        }
+        Err(problem): {
+            StopWebDav()
+            .Err(problem)
+        }
+    }
+}
+
+/// Stops sharing.
+fn StopWebDav() void {
+    const held = dav.Edit(fn(&held Option<davState>) Option<davState> { replace held with .None })
+    const state = held else { return }
+    state.server.Close()
+    state.uploads.Each(fn(key String, upload uploadState) void {
+        discard key
+        linux.CloseDescriptor(upload.fd)
+        discard values.RemoveFile(upload.part)
+    })
+}
+
+/// Returns the port files are shared on, or 0.
+fn WebDavPort() u32 {
+    var port u32 = 0
+    changeDav(fn(&state davState) void capture(&port) { port = state.port })
+    port
+}
+
+fn SetWebDavFolders(folders texts.List) void {
+    const paths = NewDavPaths(folders)
+    var pending Option<DavPaths> = .Some(paths)
+    changeDav(fn(&state davState) void capture(&pending) {
+        const fresh = replace pending with .None else { return }
+        state.paths = fresh
+    })
+}
+
+fn SetWebDavPassword(password String) void {
+    changeDav(fn(&state davState) void capture(password) { state.password = text.Copy(password) })
+}
+
+fn SetWebDavReadOnly(readOnly bool) void {
+    changeDav(fn(&state davState) void capture(readOnly) { state.readOnly = readOnly })
+}
+
+fn davReadOnly() bool {
+    var readOnly = true
+    changeDav(fn(&state davState) void capture(&readOnly) { readOnly = state.readOnly })
+    readOnly
+}
+
+fn resolveDav(path String, mustExist bool) Option<DavTarget> {
+    var found Option<DavTarget> = .None
+    changeDav(fn(&state davState) void capture(path, mustExist, &found) { found = state.paths.Resolve(path, mustExist) })
+    found
+}
+
+fn davShares() col.Vec<DavShare> {
+    var shares = col.NewVec<DavShare>()
+    changeDav(fn(&state davState) void capture(&shares) { shares = state.paths.List() })
+    shares
+}
+
+fn davAllowed(exchange sharinghost.Exchange) bool {
+    const header = exchange.Header("Authorization") else { return false }
+    if !text.StartsWith(texts.Lower(header), "basic ") { return false }
+    const given = sinty.Base64Decode(texts.TrimSpace(texts.Slice(header, 6, text.ByteLen(header))))
+    var password = ""
+    changeDav(fn(&state davState) void capture(&password) { password = text.Copy(state.password) })
+    if password == "" { return false }
+    const user = gio.GetUserName() + ":"
+    text.StartsWith(given, user) && EqualSecrets(texts.Slice(given, text.ByteLen(user), text.ByteLen(given)), password)
+}
+
+fn decodeDav(path String) String {
+    const plain = texts.UnescapeURLPath(path) else { return "" }
+    plain
+}
+
+fn folderOf(path String) String { gio.PathDirname(path) }
+
+fn nameOf(path String) String { gio.PathBasename(path) }
+
+fn beginUpload(exchange sharinghost.Exchange) void {
+    if exchange.Method() != "PUT" || davReadOnly() { return }
+    const decoded = decodeDav(exchange.Path())
+    const target = resolveDav(decoded, false) else { return }
+    if SplitDavPath(decoded).Len() < 2 { return }
+    const folder = folderOf(target.Path)
+    if !gio.FileTest(folder, gio.FileTestIsDir()) || gio.FileTest(target.Path, gio.FileTestIsDir()) { return }
+    const part = gio.BuildFilename(folder, "." + nameOf(target.Path) + "." + texts.Slice(gio.UuidStringRandom(), 0, 8) + ".part")
+    const fd = linux.CreateNew(part, 384) else { return }
+    const key = format.U64(exchange.Id())
+    const wanted = text.Copy(target.Path)
+    changeDav(fn(&state davState) void capture(key, wanted, part, fd) {
+        state.uploads.Set(key, uploadState { target = text.Copy(wanted) part = text.Copy(part) fd = fd failed = false })
+    })
+    exchange.OnChunk(fn(chunk bytes.Bytes) void capture($key) { storeChunk(key, chunk) })
+}
+
+fn storeChunk(key String, chunk bytes.Bytes) void {
+    changeDav(fn(&state davState) void capture(key, chunk) {
+        discard state.uploads.Edit(key, fn(&upload uploadState) void capture(chunk) {
+            if upload.failed { return }
+            match linux.WriteAll(upload.fd, chunk) {
+                Ok: {}
+                Err(_): { upload.failed = true }
+            }
+        })
+    })
+}
+
+fn takeUpload(exchange sharinghost.Exchange) Option<uploadState> {
+    const key = format.U64(exchange.Id())
+    var taken Option<uploadState> = .None
+    changeDav(fn(&state davState) void capture(key, &taken) { taken = state.uploads.Remove(key) })
+    taken
+}
+
+fn endUpload(exchange sharinghost.Exchange) void {
+    const upload = takeUpload(exchange) else { return }
+    linux.CloseDescriptor(upload.fd)
+    discard values.RemoveFile(upload.part)
+}
+
+fn hrefOf(decoded String, collection bool) String {
+    var written = ""
+    const parts = SplitDavPath(decoded)
+    var index = 0
+    while index < parts.Len() {
+        written += "/" + gio.UriEscapeString(parts.At(index), "", false)
+        index += 1
+    }
+    if written == "" || collection { written += "/" }
+    written
+}
+
+fn answerDav(exchange sharinghost.Exchange) void {
+    const method = exchange.Method()
+    const decoded = decodeDav(exchange.Path())
+    exchange.SetHeader("DAV", "1, 2")
+    exchange.SetHeader("MS-Author-Via", "DAV")
+    const writes = method == "PUT" || method == "DELETE" || method == "MKCOL" || method == "MOVE" || method == "COPY" || method == "PROPPATCH"
+    if writes && davReadOnly() {
+        exchange.SetStatus(403, "")
+        return
+    }
+    if method == "OPTIONS" {
+        exchange.SetHeader("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY, PROPFIND, PROPPATCH, LOCK, UNLOCK")
+        exchange.SetStatus(200, "")
+        return
+    }
+    if method == "LOCK" {
+        lockDav(exchange)
+        return
+    }
+    if method == "UNLOCK" {
+        exchange.SetStatus(204, "")
+        return
+    }
+    const result = runDav(exchange, method, decoded) else { return }
+    warn("WebDAV " + method + " " + decoded + ": " + linux.Describe(.Other(result)))
+    exchange.SetStatus(if result == 13 || result == 1 { 403 } else { 500 }, "")
+}
+
+/// Handles a method and returns the number of the system error that stopped it.
+fn runDav(exchange sharinghost.Exchange, method String, decoded String) Option<i32> {
+    if method == "PROPFIND" { return listDav(exchange, decoded) }
+    if method == "GET" || method == "HEAD" { return serveDav(exchange, decoded) }
+    if method == "PUT" { return putDav(exchange, decoded) }
+    if method == "DELETE" { return deleteDav(exchange, decoded) }
+    if method == "MKCOL" { return makeDav(exchange, decoded) }
+    if method == "MOVE" { return transferDav(exchange, decoded, true) }
+    if method == "COPY" { return transferDav(exchange, decoded, false) }
+    if method == "PROPPATCH" { return patchDav(exchange, decoded) }
+    exchange.SetStatus(405, "")
+    .None
+}
+
+fn httpDate(seconds i64) String {
+    const moment = gio.NewDateTimeFromUnixUtc(seconds) else { return "" }
+    const written = moment.Format("%a, %d %b %Y %H:%M:%S GMT") else { return "" }
+    written
+}
+
+fn typeOfFile(path String) String {
+    const start = gio.FileReadPrefix(path, 4096) else { return "application/octet-stream" }
+    const size = start.Len() else { 0 }
+    const guess = gio.ContentTypeGuessData(.Some(nameOf(path)), start, size)
+    if guess.Mime == "" { "application/octet-stream" } else { text.Copy(guess.Mime) }
+}
+
+fn isFolder(path String) bool { gio.FileTest(path, gio.FileTestIsDir()) }
+
+fn hexOf(value u64) String { gio.StrdupPrintf("%llx", [gio.PrintfU(value)]) }
+
+/// Describes a file or folder; without a path only its name is told.
+fn entryOf(decoded String, display String, path String, collection bool) Result<String, i32> {
+    var written = "<D:response><D:href>" + gio.MarkupEscapeText(hrefOf(decoded, collection)) + "</D:href><D:propstat><D:prop>"
+    written += "<D:displayname>" + gio.MarkupEscapeText(display) + "</D:displayname>"
+    if path == "" {
+        written += "<D:resourcetype><D:collection/></D:resourcetype>"
+        return .Ok(written + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+    }
+    const info = gio.Stat(path) else problem { return .Err(problem) }
+    if collection {
+        written += "<D:resourcetype><D:collection/></D:resourcetype>"
+    } else {
+        written += "<D:resourcetype/><D:getcontentlength>" + format.U64(info.Size) + "</D:getcontentlength>"
+        written += "<D:getcontenttype>" + gio.MarkupEscapeText(typeOfFile(path)) + "</D:getcontenttype>"
+    }
+    const stamp = u64.From(info.Mtime) else { 0 }
+    written += "<D:getlastmodified>" + httpDate(info.Mtime) + "</D:getlastmodified>"
+    written += "<D:getetag>\"" + hexOf(stamp) + "-" + hexOf(info.Size) + "\"</D:getetag>"
+    .Ok(written + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+}
+
+fn multistatus(exchange sharinghost.Exchange, entries String) void {
+    exchange.SetResponse("application/xml; charset=utf-8", bytes.FromText(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">" + entries + "</D:multistatus>"))
+    exchange.SetStatus(207, "Multi-Status")
+}
+
+fn insideShare(path String, root String) bool {
+    const real = canonicalPath(path) else { return false }
+    InsideDavRoot(real, root)
+}
+
+fn namesIn(folder String) Result<texts.List, i32> {
+    if !isFolder(folder) { return .Err(20) }
+    const found = values.ListDirectory(folder) else { return .Err(13) }
+    var names = texts.NewList()
+    var index = 0
+    while index < found.Size() {
+        names.Append(found.At(index))
+        index += 1
+    }
+    .Ok(names)
+}
+
+fn listDav(exchange sharinghost.Exchange, decoded String) Option<i32> {
+    const depth = exchange.Header("Depth") else { "1" }
+    const parts = SplitDavPath(decoded)
+    if parts.Len() == 0 {
+        const first = entryOf("/", HostName(), "", true) else problem { return .Some(problem) }
+        var entries = first
+        if depth != "0" {
+            const shares = davShares()
+            var index = 0
+            while index < shares.Len() {
+                var name = ""
+                var root = ""
+                shares.Visit(index, fn(share DavShare) void capture(&name, &root) {
+                    name = text.Copy(share.Name)
+                    root = text.Copy(share.Root)
+                })
+                const entry = entryOf("/" + name, name, root, true) else problem { return .Some(problem) }
+                entries += entry
+                index += 1
+            }
+        }
+        multistatus(exchange, entries)
+        return .None
+    }
+    const target = resolveDav(decoded, true) else {
+        exchange.SetStatus(404, "")
+        return .None
+    }
+    const folder = isFolder(target.Path)
+    const shown = if parts.Len() == 1 { text.Copy(target.Share.Name) } else { nameOf(target.Path) }
+    const first = entryOf(decoded, shown, target.Path, folder) else problem { return .Some(problem) }
+    var entries = first
+    if folder && depth != "0" {
+        const names = namesIn(target.Path) else problem { return .Some(problem) }
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            const child = gio.BuildFilename(target.Path, name)
+            index += 1
+            if !insideShare(child, target.Share.Root) { continue }
+            const entry = entryOf(decoded + "/" + name, name, child, isFolder(child)) else { continue }
+            entries += entry
+        }
+    }
+    multistatus(exchange, entries)
+    .None
+}
+
+fn linkTo(decoded String, name String, collection bool) String {
+    "<li><a href=\"" + gio.MarkupEscapeText(hrefOf(decoded, collection)) + "\">" + gio.MarkupEscapeText(name) + "</a></li>"
+}
+
+fn serveDav(exchange sharinghost.Exchange, decoded String) Option<i32> {
+    const whole = SplitDavPath(decoded).Len() == 0
+    var local = ""
+    if !whole {
+        const target = resolveDav(decoded, true) else {
+            exchange.SetStatus(404, "")
+            return .None
+        }
+        local = text.Copy(target.Path)
+    }
+    if whole || isFolder(local) {
+        var page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>" + gio.MarkupEscapeText(decoded) + "</title></head><body><ul>"
+        if whole {
+            davShares().Each(fn(index i32, share DavShare) void capture(&page) {
+                discard index
+                page += linkTo("/" + share.Name, share.Name, true)
+            })
+        } else {
+            const names = namesIn(local) else problem { return .Some(problem) }
+            var index = 0
+            while index < names.Len() {
+                const name = names.At(index)
+                page += linkTo(decoded + "/" + name, name, isFolder(gio.BuildFilename(local, name)))
+                index += 1
+            }
+        }
+        exchange.SetResponse("text/html; charset=utf-8", bytes.FromText(page + "</ul></body></html>"))
+        exchange.SetStatus(200, "")
+        return .None
+    }
+    const info = gio.Stat(local) else problem { return .Some(problem) }
+    const access = gio.Access(local, 4)
+    if access != 0 { return .Some(13) }
+    const kind = typeOfFile(local)
+    exchange.SetHeader("Last-Modified", httpDate(info.Mtime))
+    if exchange.Method() == "HEAD" {
+        exchange.SetHeader("Content-Type", kind)
+        exchange.SetHeader("Content-Length", format.U64(info.Size))
+    } else {
+        exchange.SetFile(kind, local)
+    }
+    exchange.SetStatus(200, "")
+    .None
+}
+
+fn putDav(exchange sharinghost.Exchange, decoded String) Option<i32> {
+    const target = resolveDav(decoded, false) else {
+        exchange.SetStatus(403, "")
+        return .None
+    }
+    if SplitDavPath(decoded).Len() < 2 {
+        exchange.SetStatus(403, "")
+        return .None
+    }
+    if !isFolder(folderOf(target.Path)) {
+        exchange.SetStatus(409, "")
+        return .None
+    }
+    if isFolder(target.Path) {
+        exchange.SetStatus(405, "")
+        return .None
+    }
+    const status = if gio.FileTest(target.Path, gio.FileTestExists()) { 204 } else { 201 }
+    match takeUpload(exchange) {
+        Some(upload): {
+            linux.CloseDescriptor(upload.fd)
+            if upload.failed || !text.Equal(upload.target, target.Path) {
+                discard values.RemoveFile(upload.part)
+                exchange.SetStatus(500, "")
+                return .None
+            }
+            const moved = values.RenameFile(upload.part, target.Path)
+            if moved != 0 {
+                discard values.RemoveFile(upload.part)
+                return .Some(moved)
+            }
+        }
+        None: {
+            match gio.FileSetContents(target.Path, exchange.Body()) {
+                Ok: {}
+                Err(_): { return .Some(13) }
+            }
+        }
+    }
+    exchange.SetStatus(status, "")
+    .None
+}
+
+/// Removes a file, or a folder with all it holds; the answer is 0 or the error that stopped it.
+fn deleteTree(path String) i32 {
+    const info = gio.Lstat(path) else problem { return problem }
+    if (info.Mode & 61440) == 16384 {
+        const names = namesIn(path) else problem { return problem }
+        var index = 0
+        while index < names.Len() {
+            const problem = deleteTree(gio.BuildFilename(path, names.At(index)))
+            if problem != 0 { return problem }
+            index += 1
+        }
+    }
+    values.RemoveFile(path)
+}
+
+/// Copies a file, a link, or a folder with all it holds; the answer is 0 or the error that stopped it.
+fn copyTree(source String, target String) i32 {
+    const info = gio.Lstat(source) else problem { return problem }
+    if (info.Mode & 61440) == 16384 {
+        if gio.Mkdir(target, 511) != 0 { return 13 }
+        const names = namesIn(source) else problem { return problem }
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            const problem = copyTree(gio.BuildFilename(source, name), gio.BuildFilename(target, name))
+            if problem != 0 { return problem }
+            index += 1
+        }
+        return 0
+    }
+    match gio.FileCopy(source, target, gio.FileCopyFlagsNofollowSymlinks()) {
+        Ok: 0
+        Err(_): 13
+    }
+}
+
+fn deleteDav(exchange sharinghost.Exchange, decoded String) Option<i32> {
+    const target = resolveDav(decoded, true) else {
+        exchange.SetStatus(404, "")
+        return .None
+    }
+    if SplitDavPath(decoded).Len() < 2 {
+        exchange.SetStatus(403, "")
+        return .None
+    }
+    const problem = deleteTree(target.Path)
+    if problem != 0 { return .Some(problem) }
+    exchange.SetStatus(204, "")
+    .None
+}
+
+fn makeDav(exchange sharinghost.Exchange, decoded String) Option<i32> {
+    const target = resolveDav(decoded, false) else {
+        exchange.SetStatus(403, "")
+        return .None
+    }
+    if SplitDavPath(decoded).Len() < 2 {
+        exchange.SetStatus(403, "")
+        return .None
+    }
+    if gio.FileTest(target.Path, gio.FileTestExists()) {
+        exchange.SetStatus(405, "")
+        return .None
+    }
+    if !isFolder(folderOf(target.Path)) {
+        exchange.SetStatus(409, "")
+        return .None
+    }
+    if gio.Mkdir(target.Path, 511) != 0 { return .Some(13) }
+    exchange.SetStatus(201, "")
+    .None
+}
+
+fn destinationOf(value String) String {
+    const parts = gio.ParseUriEncoded(value) else { return decodeDav(value) }
+    decodeDav(parts.Path)
+}
+
+fn transferDav(exchange sharinghost.Exchange, decoded String, move bool) Option<i32> {
+    const destination = exchange.Header("Destination") else {
+        exchange.SetStatus(400, "")
+        return .None
+    }
+    const wanted = destinationOf(destination)
+    const source = resolveDav(decoded, true) else {
+        exchange.SetStatus(404, "")
+        return .None
+    }
+    const target = resolveDav(wanted, false) else {
+        exchange.SetStatus(403, "")
+        return .None
+    }
+    if SplitDavPath(decoded).Len() < 2 || SplitDavPath(wanted).Len() < 2 || InsideDavRoot(target.Path, source.Path) {
+        exchange.SetStatus(403, "")
+        return .None
+    }
+    const overwrite = exchange.Header("Overwrite") else { "T" }
+    const existed = gio.FileTest(target.Path, gio.FileTestExists())
+    if existed && texts.Lower(overwrite) == "f" {
+        exchange.SetStatus(412, "")
+        return .None
+    }
+    if !isFolder(folderOf(target.Path)) {
+        exchange.SetStatus(409, "")
+        return .None
+    }
+    if existed {
+        const problem = deleteTree(target.Path)
+        if problem != 0 { return .Some(problem) }
+    }
+    const problem = if move { moveTree(source.Path, target.Path) } else { copyTree(source.Path, target.Path) }
+    if problem != 0 { return .Some(problem) }
+    exchange.SetStatus(if existed { 204 } else { 201 }, "")
+    .None
+}
+
+fn moveTree(source String, target String) i32 {
+    if values.RenameFile(source, target) == 0 { return 0 }
+    const problem = copyTree(source, target)
+    if problem != 0 { return problem }
+    deleteTree(source)
+}
+
+fn patchDav(exchange sharinghost.Exchange, decoded String) Option<i32> {
+    if resolveDav(decoded, true).IsNone() {
+        exchange.SetStatus(404, "")
+        return .None
+    }
+    multistatus(exchange, "<D:response><D:href>" + gio.MarkupEscapeText(hrefOf(decoded, false)) +
+        "</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+    .None
+}
+
+fn lockDav(exchange sharinghost.Exchange) void {
+    const token = "opaquelocktoken:" + gio.UuidStringRandom()
+    exchange.SetHeader("Lock-Token", "<" + token + ">")
+    exchange.SetResponse("application/xml; charset=utf-8", bytes.FromText(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>" +
+            "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>" +
+            "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>" + token + "</D:href></D:locktoken>" +
+            "</D:activelock></D:lockdiscovery></D:prop>"))
+    exchange.SetStatus(200, "")
+}

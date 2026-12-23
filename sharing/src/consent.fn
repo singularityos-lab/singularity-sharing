@@ -1,0 +1,144 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.fibers
+import sinty.json as jsonwriter
+import sit
+import sit.gio as gio
+import std.bytes
+import std.collections
+import std.json
+import std.text
+import texts
+
+/// What the person at the computer decided about a connection.
+struct ConsentAnswer {
+    Allowed bool
+    Control bool
+    Clipboard bool
+    Screen String
+}
+
+/// Returns the answer that allows nothing.
+fn DeniedConsent() ConsentAnswer { ConsentAnswer { Allowed = false Control = false Clipboard = false Screen = "" } }
+
+/// Returns the seconds the question stays open.
+fn ConsentTimeoutSeconds() u32 { 60 }
+
+fn member(&writer jsonwriter.Writer, name String, value String) void {
+    writer.SetMemberName(name)
+    writer.AddStringValue(value)
+}
+
+fn addItem(&writer jsonwriter.Writer, id String, label String, detail String, selected bool) void {
+    writer.BeginObject()
+    member(&writer, "id", id)
+    member(&writer, "label", label)
+    member(&writer, "detail", detail)
+    writer.SetMemberName("selected")
+    writer.AddBooleanValue(selected)
+    writer.EndObject()
+}
+
+fn addChoice(&writer jsonwriter.Writer, id String, label String, detail String) void {
+    writer.BeginObject()
+    member(&writer, "id", id)
+    member(&writer, "label", label)
+    member(&writer, "detail", detail)
+    writer.EndObject()
+}
+
+/// Writes the question for the consent dialog of the desktop; the screens are listed when there is more than one.
+fn ConsentRequest(peer String, control bool, clipboard bool, screens col.Vec<ScreenInfo>, screen String) String {
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("version")
+    writer.AddIntValue(1)
+    member(&writer, "kind", "remote")
+    member(&writer, "app_id", "")
+    member(&writer, "app_name", tr("Remote Desktop"))
+    member(&writer, "icon", "preferences-desktop-remote-desktop")
+    member(&writer, "title", tr("Share This Screen?"))
+    member(&writer, "subtitle", gio.StrdupPrintf(tr("A computer at %s wants to connect with Remote Desktop."), [gio.PrintfS(peer)]))
+    member(&writer, "body", tr("Stop sharing from the top bar."))
+    member(&writer, "grant_label", tr("Allow"))
+    member(&writer, "deny_label", tr("Deny"))
+    writer.SetMemberName("items")
+    writer.BeginArray()
+    addItem(&writer, "control", tr("Allow Control"), tr("Use the mouse and keyboard of this computer"), control)
+    addItem(&writer, "clipboard", tr("Share Clipboard"), tr("Copy and paste between both computers"), clipboard)
+    writer.EndArray()
+    if screens.Len() > 1 {
+        member(&writer, "choice_title", tr("Screen"))
+        member(&writer, "choice", screen)
+        writer.SetMemberName("choices")
+        writer.BeginArray()
+        addChoice(&writer, allScreens(), tr("All Screens"), tr("Every screen, arranged as in Displays"))
+        screens.Each(fn(index i32, info ScreenInfo) void capture(&writer) {
+            discard index
+            addChoice(&writer, info.Id, info.Label, info.Detail())
+        })
+        writer.EndArray()
+    }
+    writer.EndObject()
+    writer.Text()
+}
+
+/// Reads the answer in the last line the dialog wrote; anything unclear is a refusal.
+fn ParseConsentAnswer(output String) ConsentAnswer {
+    const lines = texts.Split(texts.TrimSpace(output), 10)
+    const line = if lines.Len() > 0 { texts.TrimSpace(lines.At(lines.Len() - 1)) } else { "" }
+    const parsed = json.Parse(line) else { return DeniedConsent() }
+    match parsed {
+        Object(found): {
+            var object = found
+            if jsonwriter.TakeInt(&object, "response", -1) != 0 { return DeniedConsent() }
+            var answer = ConsentAnswer {
+                Allowed = true Control = false Clipboard = false Screen = jsonwriter.TakeText(&object, "choice", "")
+            }
+            const selected = jsonwriter.TakeArray(&object, "selected") else { return answer }
+            var list = selected
+            while true {
+                const node = list.PopFront() else { break }
+                match node {
+                    Text(value): {
+                        if value == "control" { answer.Control = true }
+                        if value == "clipboard" { answer.Clipboard = true }
+                    }
+                    _: {}
+                }
+            }
+            return answer
+        }
+        _: {}
+    }
+    DeniedConsent()
+}
+
+/// Asks the person at the computer through the consent dialog of the desktop and waits for the answer.
+fn AskConsent(session RfbConnection, peer String, control bool, clipboard bool, screens col.Vec<ScreenInfo>, screen String) ConsentAnswer {
+    var argv = collections.NewList<String>()
+    argv.PushFront(ConsentHelper())
+    const process = sinty.LaunchCommand($argv, .Control) else problem {
+        warn("Cannot ask for Remote Desktop consent: " + problem)
+        return DeniedConsent()
+    }
+    session.KeepQuestion(.Some(process.Clone()))
+    const late = process.Clone()
+    const limit = sit.AddTimeoutSeconds(sit.PriorityDefault(), ConsentTimeoutSeconds(), fn() bool capture($late) {
+        late.ForceExit()
+        false
+    })
+    const question = ConsentRequest(peer, control, clipboard, screens, screen)
+    const output = fibers.Await<Option<String>>(fn(answer fibers.Answer<Option<String>>) void capture(process, question) {
+        const give = answer.Clone()
+        process.Collect(.Some(bytes.FromText(question)), 1048576, fn(worked bool, written String) void capture($give) {
+            give.Give(if worked { .Some(text.Copy(written)) } else { .None })
+        })
+    })
+    discard sit.RemoveSource(limit)
+    session.KeepQuestion(.None)
+    const written = output else { return DeniedConsent() }
+    ParseConsentAnswer(written)
+}

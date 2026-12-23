@@ -1,0 +1,126 @@
+package main
+
+import sinty.collections as col
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// A shared folder and the name it has on the network.
+struct DavShare {
+    Name String
+    Root String
+
+    fn Copy(self) DavShare { DavShare { Name = text.Copy(self.Name) Root = text.Copy(self.Root) } }
+}
+
+/// Where a request path leads: a path of this computer inside a share.
+struct DavTarget {
+    Path String
+    Share DavShare
+}
+
+/// Turns the paths of requests into paths inside the shared folders, never outside them.
+struct DavPaths {
+    shares col.Vec<DavShare>
+
+    fn List(self) col.Vec<DavShare> {
+        var copied = col.NewVec<DavShare>()
+        self.shares.Each(fn(index i32, share DavShare) void capture(&copied) {
+            discard index
+            copied.Push(share.Copy())
+        })
+        copied
+    }
+
+    fn Find(self, name String) Option<DavShare> {
+        var found Option<DavShare> = .None
+        self.shares.Each(fn(index i32, share DavShare) void capture(name, &found) {
+            discard index
+            if found.IsNone() && text.Equal(share.Name, name) { found = .Some(share.Copy()) }
+        })
+        found
+    }
+
+    /// Resolves a decoded request path; nothing when it leaves its share, or is missing and has to exist.
+    fn Resolve(self, decoded String, mustExist bool) Option<DavTarget> {
+        const parts = SplitDavPath(decoded)
+        if parts.Len() == 0 return .None
+        var index = 0
+        while index < parts.Len() {
+            const part = parts.At(index)
+            if part == "." || part == ".." || text.Contains(part, "\\") return .None
+            index += 1
+        }
+        const share = self.Find(parts.At(0)) else { return .None }
+        var path = text.Copy(share.Root)
+        index = 1
+        while index < parts.Len() {
+            path = gio.BuildFilename(path, parts.At(index))
+            index += 1
+        }
+        if gio.FileTest(path, gio.FileTestExists()) || gio.FileTest(path, gio.FileTestIsSymlink()) {
+            const real = canonicalPath(path) else { return .None }
+            if !InsideDavRoot(real, share.Root) return .None
+            return .Some(DavTarget { Path = path Share = share })
+        }
+        if mustExist return .None
+        const parent = canonicalPath(gio.PathDirname(path)) else { return .None }
+        if !InsideDavRoot(parent, share.Root) return .None
+        .Some(DavTarget { Path = path Share = share })
+    }
+}
+
+/// Splits a path into its named parts.
+fn SplitDavPath(path String) texts.List {
+    var parts = texts.NewList()
+    const all = texts.Split(path, 47)
+    var index = 0
+    while index < all.Len() {
+        const part = all.At(index)
+        if part != "" { parts.Append(text.Copy(part)) }
+        index += 1
+    }
+    parts
+}
+
+extern c fn realPath(path *const u8, resolved *u8) *u8 as realpath
+
+/// Follows every link of a path that exists.
+fn canonicalPath(path String) Option<String> {
+    const name = texts.NewCText(path)
+    // SAFETY: the name lives through the call and the returned text is owned here.
+    unsafe {
+        const found = realPath(name.Pointer(), null<*u8>())
+        if isNull(found) return .None
+        return .Some(texts.TextFromMalloc(found))
+    }
+}
+
+fn InsideDavRoot(path String, root String) bool {
+    path == root || text.StartsWith(path, if text.EndsWith(root, "/") { text.Copy(root) } else { root + "/" })
+}
+
+/// Shares folders under their own names, numbered when two are the same.
+fn NewDavPaths(folders texts.List) DavPaths {
+    var shares = col.NewVec<DavShare>()
+    var used = texts.NewList()
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        index += 1
+        const real = canonicalPath(folder) else { continue }
+        if !gio.FileTest(real, gio.FileTestIsDir()) { continue }
+        var base = gio.PathBasename(real)
+        if base == "" || base == "/" { base = "Folder" }
+        var name = text.Copy(base)
+        var number = 2
+        while used.Contains(texts.Lower(name)) {
+            name = base + " " + format.I64(i64.From(number))
+            number += 1
+        }
+        used.Append(texts.Lower(name))
+        shares.Push(DavShare { Name = name Root = real })
+    }
+    DavPaths { shares = shares }
+}

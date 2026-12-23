@@ -1,0 +1,152 @@
+package main
+
+import sinty
+import sinty.fibers
+import sinty.sharinghost
+import sit.gio as gio
+import std.collections
+import std.format
+import std.text
+import texts
+
+@threadlocal
+var sambaShares texts.List = texts.NewList()
+
+fn sambaWords(program String, words texts.List) own collections.List<String> {
+    var argv = collections.NewList<String>()
+    var index = words.Len() - 1
+    while index >= 0 {
+        argv.PushFront(words.At(index))
+        index -= 1
+    }
+    argv.PushFront(text.Copy(program))
+    argv
+}
+
+/// Tells whether Samba lets this person share folders.
+fn SambaAvailable(command String) bool {
+    const program = FindProgram(command)
+    if program == "" { return false }
+    var argv = texts.NewList()
+    argv.Append(program)
+    argv.Append("usershare")
+    argv.Append("info")
+    const result = sinty.RunCommand(argv, sinty.CommandFlagsQuiet()) else { return false }
+    result.ExitCode == 0 && result.Succeeded
+}
+
+/// Returns the name a folder gets as a Samba share.
+fn SambaShareName(folder String) String {
+    const base = gio.PathBasename(folder)
+    var name = ""
+    var at u64 = 0
+    while at < text.ByteLen(base) {
+        const rune = texts.RuneAt(base, at)
+        const letter = texts.Slice(base, at, at + rune.Width)
+        at += rune.Width
+        const code = u32.From(rune.Code) else { 0 }
+        if gio.UnicharIsalnum(code) || letter == "-" || letter == "_" { name += letter }
+        if letter == " " { name += "_" }
+    }
+    if name == "" { return "Folder" }
+    if text.ByteLen(name) > 32 { texts.Slice(name, 0, 32) } else { name }
+}
+
+/// Shares folders with Samba.
+fn StartSamba(command String, folders texts.List, readOnly bool) Result<void, String> {
+    StopSamba(command)
+    const program = FindProgram(command)
+    if program == "" { return .Err(tr("Samba is not installed.")) }
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        const name = SambaShareName(folder)
+        index += 1
+        var words = texts.NewList()
+        words.Append("usershare")
+        words.Append("add")
+        words.Append(text.Copy(name))
+        words.Append(folder)
+        words.Append(tr("Shared from Singularity"))
+        words.Append(if readOnly { "Everyone:R" } else { "Everyone:F" })
+        words.Append("guest_ok=n")
+        const outcome = runSamba(program, words)
+        if outcome != "" { return .Err(outcome) }
+        sambaShares.Edit(fn(&created texts.List) void capture(name) { created.Append(text.Copy(name)) })
+    }
+    .Ok
+}
+
+/// Runs the Samba tool in a worker and returns what it complained about; empty when it worked.
+fn runSamba(program String, words texts.List) String {
+    var argv = words.Copy()
+    argv = argv.WithAt(0, text.Copy(program))
+    fibers.InWorker<String>(fn() String capture($argv) {
+        const result = sinty.RunCommand(argv, sinty.CommandFlagsCapture()) else problem { return problem }
+        if result.Succeeded { return "" }
+        const said = texts.TrimSpace(result.ErrorOutput)
+        if said == "" { "net" } else { said }
+    })
+}
+
+/// Stops sharing with Samba.
+fn StopSamba(command String) void {
+    const program = FindProgram(command)
+    const created = sambaShares.Edit(fn(&held texts.List) texts.List { replace held with texts.NewList() })
+    if program == "" { return }
+    var index = 0
+    while index < created.Len() {
+        var argv = texts.NewList()
+        argv.Append(text.Copy(program))
+        argv.Append("usershare")
+        argv.Append("delete")
+        argv.Append(created.At(index))
+        discard sinty.RunCommand(argv, sinty.CommandFlagsQuiet())
+        index += 1
+    }
+}
+
+/// The two ways to share files: over WebDAV from this program, or with Samba.
+enum FileBackend {
+    None
+    WebDav
+    Samba
+}
+
+methods FileBackend {
+    /// Names the way for the settings page.
+    fn Id(self) String {
+        match self {
+            None: ""
+            WebDav: "webdav"
+            Samba: "samba"
+        }
+    }
+
+    /// Returns where other computers find the files; empty when nothing is shared.
+    fn Address(self) String {
+        match self {
+            None: ""
+            WebDav: {
+                const port = WebDavPort()
+                if port == 0 { "" } else { "davs://" + HostName() + ".local:" + format.U32(port) + "/" }
+            }
+            Samba: {
+                const shared = sambaShares.With(fn(created texts.List) bool { created.Len() > 0 })
+                if shared { "smb://" + HostName() + ".local/" } else { "" }
+            }
+        }
+    }
+}
+
+/// Prepares sharing of music, pictures and videos.
+fn NewMediaSharing(config Config) sharinghost.MediaServer {
+    const wanted = config.Backend("MediaSharing") != "none"
+    sharinghost.MediaServer {
+        Program = if wanted { FindProgram(config.GetString("MediaSharing", "Command", "rygel")) } else { "" }
+        StateDir = StateDir()
+    }
+}
+
+/// Returns the name media players show for this computer.
+fn MediaShareName() String { gio.StrdupPrintf(tr("%s on %s"), [gio.PrintfS(gio.GetRealName()), gio.PrintfS(HostName())]) }

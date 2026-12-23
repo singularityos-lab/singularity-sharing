@@ -1,0 +1,478 @@
+package main
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.fibers
+import sinty.numeric as num
+import sinty.sharinghost
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn denyCooldownSeconds() i64 { 30 }
+
+struct remoteState {
+    identity Option<own sharinghost.Credentials>
+    listening bool
+    problem String
+    port u32
+    available bool
+    control bool
+    screen String
+    display Option<sharinghost.Display>
+    listener Option<sharinghost.Listener>
+    feeds col.Map<u64>
+    next u32
+    asking bool
+    denied col.Map<i64>
+    mime String
+    screensIdle bool
+    sessionsChanged sinty.Handlers
+    screensChanged sinty.Handlers
+}
+
+@threadlocal
+var remote remoteState = remoteState {
+    identity = .None listening = false problem = "" port = 0 available = false control = true screen = allScreens()
+    display = .None listener = .None feeds = col.NewMap<u64>() next = 1 asking = false denied = col.NewMap<i64>()
+    mime = "" screensIdle = false sessionsChanged = sinty.NewHandlers() screensChanged = sinty.NewHandlers()
+}
+
+/// Prepares the server with the certificate it shows, and looks at what the compositor can do.
+fn PrepareRemoteDesktop($identity own sharinghost.Credentials) void {
+    var pending Option<own sharinghost.Credentials> = .Some(identity)
+    remote.Edit(fn(&state remoteState) void capture(&pending) { state.identity = replace pending with .None })
+    discard probeDisplay()
+}
+
+/// Runs a handler whenever a session starts or ends, or the server changes.
+fn OnSessionsChanged($handler fn() void) void {
+    var pending Option<fn() void> = .Some(handler)
+    remote.Edit(fn(&state remoteState) void capture(&pending) {
+        const run = replace pending with .None else { return }
+        discard state.sessionsChanged.Add($run)
+    })
+}
+
+/// Runs a handler whenever a screen comes, goes or changes.
+fn OnScreensChanged($handler fn() void) void {
+    var pending Option<fn() void> = .Some(handler)
+    remote.Edit(fn(&state remoteState) void capture(&pending) {
+        const run = replace pending with .None else { return }
+        discard state.screensChanged.Add($run)
+    })
+}
+
+fn tellSessions() void {
+    var batch = remote.Edit(fn(&state remoteState) sinty.HandlerBatch { state.sessionsChanged.Take() })
+    batch.Call()
+}
+
+fn remoteDisplay() Option<sharinghost.Display> { remote.With(fn(state remoteState) Option<sharinghost.Display> { state.display }) }
+
+fn RemoteListening() bool { remote.With(fn(state remoteState) bool { state.listening }) }
+
+fn RemoteAvailable() bool { remote.With(fn(state remoteState) bool { state.available }) }
+
+fn RemoteProblem() String { remote.With(fn(state remoteState) String { text.Copy(state.problem) }) }
+
+fn RemotePort() u32 { remote.With(fn(state remoteState) u32 { state.port }) }
+
+fn DefaultControl() bool { remote.With(fn(state remoteState) bool { state.control }) }
+
+fn DefaultScreen() String { remote.With(fn(state remoteState) String { text.Copy(state.screen) }) }
+
+/// Sets what a session may do and see when nobody chooses.
+fn SetRemoteDefaults(control bool, screen String) void {
+    const changed = remote.Edit(fn(&state remoteState) bool capture(control, screen) {
+        state.control = control
+        state.screen = text.Copy(screen)
+        true
+    })
+    if changed { tellSessions() }
+}
+
+fn noteRemote(available bool, problem String) void {
+    remote.Edit(fn(&state remoteState) void capture(available, problem) {
+        state.available = available
+        state.problem = text.Copy(problem)
+    })
+}
+
+fn probeDisplay() bool {
+    if remoteDisplay().IsNone() {
+        match sharinghost.OpenDisplay() {
+            Ok(display): {
+                display.OnClipboard(fn(types texts.List, fromHere bool) void {
+                    discard types
+                    clipboardChanged(fromHere)
+                })
+                display.OnOutputs(fn() void { outputsChanged() })
+                remote.Edit(fn(&state remoteState) void capture(display) { state.display = .Some(display) })
+            }
+            Err(problem): {
+                noteRemote(false, problem)
+                return false
+            }
+        }
+    }
+    const display = remoteDisplay() else { return false }
+    const available = display.CanCapture()
+    if available {
+        remote.Edit(fn(&state remoteState) void { state.available = true })
+    } else {
+        noteRemote(false, tr("This compositor cannot share its screen."))
+    }
+    available
+}
+
+fn outputsChanged() void {
+    const first = remote.Edit(fn(&state remoteState) bool {
+        const free = !state.screensIdle
+        state.screensIdle = true
+        free
+    })
+    if !first { return }
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+        var batch = remote.Edit(fn(&state remoteState) sinty.HandlerBatch {
+            state.screensIdle = false
+            state.screensChanged.Take()
+        })
+        batch.Call()
+        false
+    })
+}
+
+/// Lists the screens of this computer.
+fn RemoteScreens() col.Vec<ScreenInfo> {
+    const display = remoteDisplay() else { return col.NewVec<ScreenInfo>() }
+    ScreensOf(display)
+}
+
+/// Returns a screen that exists, or all of them.
+fn ResolveScreen(wanted String) String {
+    if wanted == allScreens() || wanted == "" { return allScreens() }
+    var found = false
+    RemoteScreens().Each(fn(index i32, info ScreenInfo) void capture(wanted, &found) {
+        discard index
+        if text.Equal(info.Id, wanted) { found = true }
+    })
+    if found { text.Copy(wanted) } else { allScreens() }
+}
+
+fn KeyboardLayouts() String {
+    const display = remoteDisplay() else { return "" }
+    display.KeymapLayouts()
+}
+
+/// Lists the sessions that show a screen.
+fn ActiveSessions() col.Vec<SessionInfo> {
+    var list = col.NewVec<SessionInfo>()
+    OpenSessions().Each(fn(index i32, session RfbConnection) void capture(&list) {
+        discard index
+        const info = session.Info()
+        if info.Active { list.Push(info) }
+    })
+    list
+}
+
+/// Listens for viewers.
+fn StartRemoteDesktop(port u32, address String) void {
+    if RemoteListening() && RemotePort() == port { return }
+    StopRemoteDesktop()
+    if !probeDisplay() { return }
+    match sharinghost.Listen(address, port, fn(stream sharinghost.Stream, peer String) void { viewerArrived(stream, peer) }) {
+        Ok(listener): {
+            remote.Edit(fn(&state remoteState) void capture(listener, port) {
+                state.listener = .Some(listener)
+                state.port = port
+                state.problem = ""
+                state.listening = true
+            })
+        }
+        Err(problem): {
+            const message = gio.StrdupPrintf(tr("Cannot listen on port %u: %s"), [gio.PrintfU(u64.From(port)), gio.PrintfS(problem)])
+            remote.Edit(fn(&state remoteState) void capture(message) { state.problem = text.Copy(message) })
+        }
+    }
+    tellSessions()
+}
+
+/// Stops listening and ends every session.
+fn StopRemoteDesktop() void {
+    const held = remote.Edit(fn(&state remoteState) Option<sharinghost.Listener> {
+        state.listening = false
+        replace state.listener with .None
+    })
+    match held {
+        Some(listener): {
+            listener.Close()
+            tellSessions()
+        }
+        None: {}
+    }
+    StopAllSessions()
+}
+
+fn StopAllSessions() void {
+    OpenSessions().Each(fn(index i32, session RfbConnection) void {
+        discard index
+        session.Close()
+    })
+}
+
+/// Ends one session; false when there is none with this number.
+fn StopSession(id u32) bool {
+    var found = false
+    OpenSessions().Each(fn(index i32, session RfbConnection) void capture(id, &found) {
+        discard index
+        if session.Id != id || found { return }
+        found = true
+        session.Close()
+    })
+    found
+}
+
+fn viewerArrived(stream sharinghost.Stream, address String) void {
+    var peer = if address == "" { "unknown" } else { text.Copy(address) }
+    if text.StartsWith(peer, "::ffff:") { peer = texts.Slice(peer, 7, text.ByteLen(peer)) }
+    const now = gio.GetMonotonicTime()
+    const refused = remote.With(fn(state remoteState) bool capture(peer, now) {
+        var until i64 = 0
+        discard state.denied.Visit(peer, fn(moment i64) void capture(&until) { until = moment })
+        until > now
+    })
+    if refused {
+        stream.Close()
+        return
+    }
+    AdoptViewer(stream, peer)
+}
+
+/// Starts a session on a connection.
+fn AdoptViewer(stream sharinghost.Stream, peer String) void {
+    const id = remote.Edit(fn(&state remoteState) u32 {
+        const taken = state.next
+        state.next += 1
+        taken
+    })
+    const session = NewRfbConnection(id, stream, peer)
+    fibers.Start(fn() void capture(session) { session.Run() })
+}
+
+/// Starts the encrypted part of a session with the certificate of this computer.
+fn StartSessionTls(stream sharinghost.Stream, $done fn(bool) void) void {
+    var pending Option<fn(bool) void> = .Some(done)
+    remote.With(fn(state remoteState) void capture(stream, &pending) {
+        const finish = replace pending with .None else { return }
+        withIdentity(state.identity, stream, $finish)
+    })
+}
+
+fn withIdentity(identity Option<own sharinghost.Credentials>, stream sharinghost.Stream, $done fn(bool) void) void {
+    match identity {
+        Some(credentials): stream.StartTls(credentials, $done)
+        None: done(false)
+    }
+}
+
+/// Runs when a session starts to show a screen.
+fn SessionAuthorized(info SessionInfo) void {
+    say("Remote Desktop session " + format.U32(info.Id) + " from " + info.Peer + " started (control " + yesNo(info.Control) +
+        ", screen " + info.Screen + ")")
+    tellSessions()
+}
+
+/// Runs when a connection ends.
+fn SessionFinished(info SessionInfo) void {
+    releaseFeeds()
+    match remoteDisplay() {
+        Some(display): { if !anyControl() { display.ReleaseAll() } }
+        None: {}
+    }
+    if info.Started == 0 { return }
+    say("Remote Desktop session " + format.U32(info.Id) + " from " + info.Peer + " ended after sending " + format.U64(info.Sent) + " bytes")
+    tellSessions()
+}
+
+fn anyControl() bool {
+    var found = false
+    ActiveSessions().Each(fn(index i32, info SessionInfo) void capture(&found) {
+        discard index
+        if info.Control { found = true }
+    })
+    found
+}
+
+/// Tells whether a password lets viewers in without a question.
+fn HasUnattendedPassword() bool {
+    if !SharingSettings().GetBoolean("remote-desktop-unattended") { return false }
+    LookupSharingSecret(RemoteDesktopSecret()) != ""
+}
+
+/// Checks the name and password a viewer gave.
+fn CheckPassword(user String, password String) bool {
+    if !HasUnattendedPassword() { return false }
+    const secret = LookupSharingSecret(RemoteDesktopSecret())
+    const known = user == "" || user == gio.GetUserName()
+    known && secret != "" && EqualSecrets(secret, password)
+}
+
+/// Asks about a session; nothing when another question is still open.
+fn RequestConsent(session RfbConnection) Option<ConsentAnswer> {
+    const free = remote.Edit(fn(&state remoteState) bool {
+        const idle = !state.asking
+        state.asking = true
+        idle
+    })
+    if !free { return .None }
+    const peer = session.Info().Peer
+    const answer = AskConsent(session, peer, DefaultControl(), true, RemoteScreens(), ResolveScreen(DefaultScreen()))
+    const until = gio.GetMonotonicTime() + denyCooldownSeconds() * 1000000
+    const allowed = answer.Allowed
+    remote.Edit(fn(&state remoteState) void capture(peer, until, allowed) {
+        state.asking = false
+        if !allowed { state.denied.Set(text.Copy(peer), until) }
+    })
+    .Some(answer)
+}
+
+/// Returns the feed of a screen, started when nobody watches it yet.
+fn FeedFor(wanted String) Option<ScreenFeed> {
+    const display = remoteDisplay() else { return .None }
+    if !display.CanCapture() { return .None }
+    const id = ResolveScreen(wanted)
+    var known u64 = 0
+    remote.With(fn(state remoteState) void capture(id, &known) {
+        discard state.feeds.Visit(id, fn(feed u64) void capture(&known) { known = feed })
+    })
+    const before = ScreenFeed { Id = known }
+    if known != 0 && !before.Stopped() { return .Some(before) }
+    const feed = OpenScreenFeed(display, id) else { return .None }
+    const fresh = feed.Id
+    remote.Edit(fn(&state remoteState) void capture(id, fresh) { state.feeds.Set(text.Copy(id), fresh) })
+    .Some(feed)
+}
+
+/// Hands a changed picture to the sessions that show it.
+fn feedDamaged(feed u64, damage col.Vec<i32>) void {
+    OpenSessions().Each(fn(index i32, session RfbConnection) void capture(feed, damage) {
+        discard index
+        if session.Uses(feed) { session.FrameDamaged(damage) }
+    })
+}
+
+/// Ends the sessions of a capture that stopped.
+fn feedEnded(feed u64) void {
+    OpenSessions().Each(fn(index i32, session RfbConnection) void capture(feed) {
+        discard index
+        if session.Uses(feed) { session.Close() }
+    })
+    forgetFeed(feed)
+    ScreenFeed { Id = feed }.Close()
+}
+
+fn forgetFeed(feed u64) void {
+    remote.Edit(fn(&state remoteState) void capture(feed) {
+        var index = state.feeds.Len() - 1
+        while index >= 0 {
+            var held u64 = 0
+            state.feeds.VisitAt(index, fn(id u64) void capture(&held) { held = id })
+            if held == feed { discard state.feeds.TakeAt(index) }
+            index -= 1
+        }
+    })
+}
+
+fn releaseFeeds() void {
+    var known = col.NewVec<u64>()
+    remote.With(fn(state remoteState) void capture(&known) {
+        state.feeds.Each(fn(name String, feed u64) void capture(&known) {
+            discard name
+            known.Push(feed)
+        })
+    })
+    known.Each(fn(index i32, id u64) void {
+        discard index
+        const feed = ScreenFeed { Id = id }
+        var used = !feed.Idle()
+        OpenSessions().Each(fn(place i32, session RfbConnection) void capture(id, &used) {
+            discard place
+            if session.Uses(id) { used = true }
+        })
+        if used { return }
+        forgetFeed(id)
+        feed.Close()
+    })
+}
+
+fn PressPointer(code u32, pressed bool) void {
+    const display = remoteDisplay() else { return }
+    display.PointerButton(code, pressed)
+}
+
+fn ScrollPointer(axis u32, steps i32) void {
+    const display = remoteDisplay() else { return }
+    display.PointerAxisDiscrete(axis, steps)
+}
+
+fn KeyEvent(keysym u32, pressed bool) void {
+    const display = remoteDisplay() else { return }
+    if !display.Keysym(keysym, pressed) { trace("No key for keysym 0x" + gio.StrdupPrintf("%x", [gio.PrintfU(u64.From(keysym))])) }
+}
+
+/// Puts the text a viewer copied on the clipboard and passes it to the others.
+fn ClientCutText(from u32, content String) void {
+    const display = remoteDisplay() else { return }
+    if !display.CanClipboard() { return }
+    display.SetClipboardText(content)
+    OpenSessions().Each(fn(index i32, session RfbConnection) void capture(from, content) {
+        discard index
+        if session.Id != from { session.SendCutText(content) }
+    })
+}
+
+fn clipboardChanged(fromHere bool) void {
+    if fromHere { return }
+    const display = remoteDisplay() else { return }
+    const mime = display.TextMimeType()
+    if mime == "" { return }
+    var wanted = false
+    ActiveSessions().Each(fn(index i32, info SessionInfo) void capture(&wanted) {
+        discard index
+        if info.Clipboard { wanted = true }
+    })
+    if !wanted { return }
+    remote.Edit(fn(&state remoteState) void capture(mime) { state.mime = text.Copy(mime) })
+    fibers.Start(fn() void capture(display, mime) { readClipboard(display, mime) })
+}
+
+fn readClipboard(display sharinghost.Display, mime String) void {
+    const ends = linux.Pipe() else { return }
+    const reader = ends.Reader
+    discard display.ReceiveClipboard(mime, ends.Writer)
+    var data = num.NewOctets(0)
+    var failed = false
+    while data.Len() < 1048576 {
+        discard fibers.WaitFor(reader, 1)
+        const chunk = linux.ReadSome(reader, 65536) else {
+            failed = true
+            break
+        }
+        const size = chunk.Len() else { 0 }
+        if size == 0 { break }
+        discard data.AppendBytes(chunk)
+    }
+    linux.CloseDescriptor(reader)
+    if failed { return }
+    const current = remote.With(fn(state remoteState) bool capture(mime) { text.Equal(state.mime, mime) })
+    if !current { return }
+    const content = bytesOf(data).Text() else { return }
+    OpenSessions().Each(fn(index i32, session RfbConnection) void capture(content) {
+        discard index
+        session.SendCutText(content)
+    })
+}

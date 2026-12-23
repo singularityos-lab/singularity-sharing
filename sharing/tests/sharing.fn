@@ -1,0 +1,112 @@
+package main
+
+import sinty.collections as col
+import sit.gio as gio
+import std.text
+import texts
+
+fn numbers(values col.Vec<i32>) String {
+    var written = ""
+    values.Each(fn(index i32, value i32) void capture(&written) {
+        if index > 0 { written += " " }
+        written += gio.StrdupPrintf("%d", [gio.PrintfD(i64.From(value))])
+    })
+    written
+}
+
+test "changed tiles merge into rectangles" {
+    var tiles = NewDirtyTiles(200, 100)
+    expect(numbers(tiles.Take(0, 0, 200, 100)) == "")
+    tiles.Mark(70, 10, 5, 5)
+    expect(numbers(tiles.Take(0, 0, 200, 100)) == "64 0 64 64")
+    expect(numbers(tiles.Take(0, 0, 200, 100)) == "")
+    tiles.MarkAll()
+    expect(numbers(tiles.Take(0, 0, 200, 100)) == "0 0 200 100")
+    tiles.Mark(0, 0, 10, 10)
+    tiles.Mark(0, 70, 10, 10)
+    tiles.Mark(150, 70, 10, 10)
+    expect(numbers(tiles.Take(0, 0, 200, 100)) == "0 0 64 100 128 64 64 36")
+    tiles.Mark(0, 0, 70, 100)
+    expect(numbers(tiles.Take(0, 0, 200, 100)) == "0 0 128 100")
+    tiles.Mark(0, 0, 200, 100)
+    expect(numbers(tiles.Take(10, 10, 20, 20)) == "10 10 20 20")
+    tiles.Mark(-50, -50, 10, 10)
+    expect(numbers(tiles.Take(0, 0, 200, 100)) == "")
+}
+
+fn resolved(paths DavPaths, path String, mustExist bool) String {
+    match paths.Resolve(path, mustExist) {
+        Some(target): target.Path + ""
+        None: ""
+    }
+}
+
+test "request paths never leave their share" {
+    const base = gio.BuildFilename(if gio.Getenv("TMPDIR") == "" { "." } else { gio.Getenv("TMPDIR") }, "sharing-" + gio.UuidStringRandom())
+    discard gio.MkdirWithParents(gio.BuildFilename3(base, "Other", "Documents"), 448)
+    discard gio.MkdirWithParents(gio.BuildFilename(base, "Documents"), 448)
+    const root = canonicalPath(base) else { "" }
+    const docs = gio.BuildFilename(root, "Documents")
+    const other = gio.BuildFilename(root, "Other")
+    expect(makeLink(other, gio.BuildFilename(docs, "escape")))
+    expect(makeLink("/etc", gio.BuildFilename(docs, "etc")))
+    var folders = texts.NewList()
+    folders.Append(docs + "")
+    folders.Append(gio.BuildFilename(other, "Documents"))
+    folders.Append("/nonexistent")
+    const paths = NewDavPaths(folders)
+    expect(paths.List().Len() == 2)
+    expect(!paths.Find("Documents").IsNone())
+    expect(!paths.Find("Documents 2").IsNone())
+    expect(resolved(paths, "/Documents", true) == docs)
+    expect(resolved(paths, "/Documents/../Other", false) == "")
+    expect(resolved(paths, "/Documents/escape", true) == "")
+    expect(resolved(paths, "/Documents/etc/passwd", false) == "")
+    expect(resolved(paths, "/Documents/new.txt", false) == gio.BuildFilename(docs, "new.txt"))
+    expect(resolved(paths, "/Documents/new.txt", true) == "")
+    expect(resolved(paths, "/Documents/missing/new.txt", false) == "")
+    expect(resolved(paths, "/Nope/x", false) == "")
+    expect(resolved(paths, "/", false) == "")
+    expect(!InsideDavRoot("/a/bc", "/a/b"))
+    expect(InsideDavRoot("/a/b/c", "/a/b"))
+}
+
+extern c fn symbolicLink(target *const u8, path *const u8) i32 as symlink
+
+fn makeLink(target String, path String) bool {
+    const first = texts.NewCText(target)
+    const second = texts.NewCText(path)
+    // SAFETY: both texts live through the call.
+    unsafe { return symbolicLink(first.Pointer(), second.Pointer()) == 0 }
+}
+
+fn monitor(id String, label String, x i32, width i32, height i32, scale f64) ScreenInfo {
+    ScreenInfo { Id = id + "" Label = label + "" X = x Y = 0 Width = width Height = height Scale = scale }
+}
+
+test "the consent question lists what can be allowed" {
+    var screens = col.NewVec<ScreenInfo>()
+    const single = ConsentRequest("192.0.2.4", true, false, screens, "all")
+    expect(text.Contains(single, "\"kind\":\"remote\""))
+    expect(text.Contains(single, "192.0.2.4"))
+    expect(text.Contains(single, "\"detail\":\"Use the mouse and keyboard of this computer\",\"selected\":true"))
+    expect(text.Contains(single, "\"detail\":\"Copy and paste between both computers\",\"selected\":false"))
+    screens.Push(monitor("HDMI-A-1", "Dell U2720Q", 0, 1920, 1080, 2.0))
+    expect(!text.Contains(ConsentRequest("192.0.2.4", false, true, screens, "all"), "choices"))
+    screens.Push(monitor("eDP-1", "Built-in", 1920, 1280, 800, 1.25))
+    const both = ConsentRequest("192.0.2.4", false, true, screens, "eDP-1")
+    expect(text.Contains(both, "\"choice\":\"eDP-1\""))
+    expect(text.Contains(both, "\"id\":\"all\""))
+    expect(col.At(screens, 0).Detail() == "3840 × 2160, scale 2")
+    expect(col.At(screens, 1).Detail() == "1600 × 1000, scale 1.25")
+}
+
+test "only a clear answer allows a connection" {
+    const first = ParseConsentAnswer("noise\n{\"response\":0,\"choice\":\"\",\"selected\":[\"clipboard\"]}\n")
+    expect(first.Allowed && !first.Control && first.Clipboard)
+    const second = ParseConsentAnswer("{\"response\":1,\"choice\":\"\",\"selected\":[\"control\"]}")
+    expect(!second.Allowed && !second.Control)
+    expect(!ParseConsentAnswer("garbage").Allowed)
+    const third = ParseConsentAnswer("{\"response\":0,\"choice\":\"HDMI-A-1\",\"selected\":[\"control\"]}")
+    expect(third.Allowed && third.Control && third.Screen == "HDMI-A-1")
+}

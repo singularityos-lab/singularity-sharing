@@ -1,0 +1,8 @@
+package main
+
+import sinty.i18n
+
+fn main() i32 {
+    discard i18n.SetLocaleCategory(.All, "")
+    RunDaemon()
+}

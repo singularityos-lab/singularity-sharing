@@ -1,0 +1,290 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.fibers
+import sinty.numeric as num
+import sinty.sharinghost
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn allScreens() String { "all" }
+
+/// A screen as the settings and the consent dialog show it.
+struct ScreenInfo {
+    Id String
+    Label String
+    X i32
+    Y i32
+    Width i32
+    Height i32
+    Scale f64
+
+    fn Clone(self) ScreenInfo {
+        ScreenInfo {
+            Id = text.Copy(self.Id) Label = text.Copy(self.Label) X = self.X Y = self.Y
+            Width = self.Width Height = self.Height Scale = self.Scale
+        }
+    }
+
+    /// Returns the size in pixels, with the scale when it is not one.
+    fn Detail(self) String {
+        const size = pixelText(self.Width, self.Scale) + " × " + pixelText(self.Height, self.Scale)
+        if self.Scale != 1.0 {
+            return gio.StrdupPrintf(tr("%s, scale %s"), [gio.PrintfS(size), gio.PrintfS(ScaleText(self.Scale))])
+        }
+        size
+    }
+}
+
+fn pixelText(length i32, scale f64) String { format.I32(num.RoundInt(f64.From(length) * scale)) }
+
+/// Writes a scale with at most two decimals and no trailing zeros.
+fn ScaleText(scale f64) String {
+    var written = gio.StrdupPrintf("%.2f", [gio.PrintfF(scale)])
+    while text.EndsWith(written, "0") { written = texts.Slice(written, 0, text.ByteLen(written) - 1) }
+    if text.EndsWith(written, ".") { written = texts.Slice(written, 0, text.ByteLen(written) - 1) }
+    written
+}
+
+/// Lists the screens of the session.
+fn ScreensOf(display sharinghost.Display) col.Vec<ScreenInfo> {
+    var list = col.NewVec<ScreenInfo>()
+    const names = display.Outputs()
+    var index = 0
+    while index < names.Len() {
+        match display.OutputInfo(names.At(index)) {
+            Some(info): list.Push(ScreenInfo {
+                Id = text.Copy(info.Name) Label = text.Copy(info.Description) X = info.X Y = info.Y
+                Width = info.Width Height = info.Height Scale = info.Scale
+            })
+            None: {}
+        }
+        index += 1
+    }
+    list
+}
+
+extern c fn pictureNew(size usize) *void as malloc
+extern c fn pictureFree(picture *void) void as free
+extern c fn pictureCopy(target *void, source *const void, size usize) *void as memcpy
+
+struct feedState {
+    grabber Option<sharinghost.Capture>
+    output String
+    width i32
+    height i32
+    ready bool
+    stopped bool
+    picture Option<*void>
+    waiters col.Vec<fibers.Fiber>
+}
+
+@threadlocal
+var feeds col.Map<feedState> = col.NewMap<feedState>()
+
+/// The live picture of one screen, or of all of them, shared by the sessions that watch it.
+struct ScreenFeed {
+    Id u64
+
+    fn change(self, apply fn(&feedState) void) void {
+        const key = format.U64(self.Id)
+        feeds.Edit(fn(&table col.Map<feedState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// Names the screen this feed shows.
+    fn Output(self) String {
+        var output = ""
+        self.change(fn(&state feedState) void capture(&output) { output = text.Copy(state.output) })
+        output
+    }
+
+    fn Width(self) i32 {
+        var width i32 = 0
+        self.change(fn(&state feedState) void capture(&width) { width = state.width })
+        width
+    }
+
+    fn Height(self) i32 {
+        var height i32 = 0
+        self.change(fn(&state feedState) void capture(&height) { height = state.height })
+        height
+    }
+
+    /// Tells whether the feed has ended.
+    fn Stopped(self) bool {
+        var stopped = true
+        self.change(fn(&state feedState) void capture(&stopped) { stopped = state.stopped })
+        stopped
+    }
+
+    /// Lends the whole picture.
+    fn Picture(self) Option<sharinghost.Frame> {
+        var frame Option<sharinghost.Frame> = .None
+        self.change(fn(&state feedState) void capture(&frame) {
+            const memory = state.picture else { return }
+            // SAFETY: the picture lives in the state until the feed is closed or its size changes, both on this thread.
+            unsafe {
+                frame = .Some(sharinghost.Frame { Pixels = pointerCast<*const u8>(memory) Width = state.width Height = state.height })
+            }
+        })
+        frame
+    }
+
+    /// Waits up to five seconds for the first picture.
+    fn WaitForFrame(self) bool {
+        if self.Stopped() { return false }
+        if self.ready() { return true }
+        const waiter = fibers.Current()
+        self.change(fn(&state feedState) void capture(waiter) { state.waiters.Push(waiter.Clone()) })
+        const feed = ScreenFeed { Id = self.Id }
+        const limit = sit.AddTimeoutSeconds(sit.PriorityDefault(), 5, fn() bool capture(feed) {
+            feed.wake()
+            false
+        })
+        fibers.Pause()
+        discard sit.RemoveSource(limit)
+        self.ready()
+    }
+
+    fn ready(self) bool {
+        var ready = false
+        self.change(fn(&state feedState) void capture(&ready) { ready = state.ready })
+        ready
+    }
+
+    fn wake(self) void {
+        self.change(fn(&state feedState) void {
+            while state.waiters.Len() > 0 {
+                const waiter = state.waiters.RemoveAt(0)
+                waiter.Resume()
+            }
+        })
+    }
+
+    /// Tells whether nobody waits for a picture.
+    fn Idle(self) bool {
+        var idle = true
+        self.change(fn(&state feedState) void capture(&idle) { idle = state.waiters.Len() == 0 })
+        idle
+    }
+
+    /// Moves the pointer to a place of the picture.
+    fn Pointer(self, x i32, y i32) void {
+        var held Option<sharinghost.Capture> = .None
+        self.change(fn(&state feedState) void capture(&held) { if !state.stopped { held = state.grabber } })
+        const shown = held else { return }
+        shown.MovePointer(f64.From(x), f64.From(y))
+    }
+
+    /// Ends the capture.
+    fn Close(self) void {
+        self.change(fn(&state feedState) void { state.stopped = true })
+        self.wake()
+        const key = format.U64(self.Id)
+        const removed = feeds.Edit(fn(&table col.Map<feedState>) Option<feedState> capture(key) { table.Remove(key) })
+        const state = removed else { return }
+        match state.grabber {
+            Some(shown): shown.Close()
+            None: {}
+        }
+        const memory = state.picture else { return }
+        // SAFETY: the picture was allocated here and its state has left the table.
+        unsafe { pictureFree(memory) }
+    }
+
+    fn frameArrived(self, frame sharinghost.Frame, damage col.Vec<i32>) void {
+        var resized = false
+        var first = false
+        self.change(fn(&state feedState) void capture(frame, damage, &resized, &first) {
+            resized = frame.Width != state.width || frame.Height != state.height || state.picture.IsNone()
+            keepFrame(&state, frame, damage, resized)
+            first = !state.ready
+            state.ready = true
+        })
+        if first { self.wake() }
+        if resized || first {
+            var all = col.NewVec<i32>()
+            all.Push(0)
+            all.Push(0)
+            all.Push(frame.Width)
+            all.Push(frame.Height)
+            feedDamaged(self.Id, all)
+            return
+        }
+        feedDamaged(self.Id, damage)
+    }
+
+    fn captureStopped(self) void {
+        if self.Stopped() { return }
+        self.change(fn(&state feedState) void {
+            state.stopped = true
+            state.ready = false
+        })
+        self.wake()
+        feedEnded(self.Id)
+    }
+}
+
+fn keepFrame(&state feedState, frame sharinghost.Frame, damage col.Vec<i32>, resized bool) void {
+    const stride = usize.From(frame.Width) else { return }
+    const rows = usize.From(frame.Height) else { return }
+    // SAFETY: both pictures hold width by height pixels of four bytes and every copied row is cut to them.
+    unsafe {
+        const source = pointerCast<*const u8>(frame.Pixels)
+        if resized {
+            match state.picture {
+                Some(old): pictureFree(old)
+                None: {}
+            }
+            const fresh = pictureNew(stride * rows * 4 + 4)
+            discard pictureCopy(fresh, pointerCast<*const void>(source), stride * rows * 4)
+            state.picture = .Some(fresh)
+            state.width = frame.Width
+            state.height = frame.Height
+            return
+        }
+        const memory = state.picture else { return }
+        const target = pointerCast<*u8>(memory)
+        var index = 0
+        while index + 3 < damage.Len() {
+            const x = larger(col.At(damage, index), 0)
+            const y = larger(col.At(damage, index + 1), 0)
+            const right = smaller(col.At(damage, index) + col.At(damage, index + 2), frame.Width)
+            const bottom = smaller(col.At(damage, index + 1) + col.At(damage, index + 3), frame.Height)
+            index += 4
+            if right <= x { continue }
+            const length = usize.From((right - x) * 4) else { continue }
+            var row = y
+            while row < bottom {
+                const start = usize.From(row * frame.Width * 4 + x * 4) else { break }
+                discard pictureCopy(pointerCast<*void>(target + start), pointerCast<*const void>(source + start), length)
+                row += 1
+            }
+        }
+    }
+}
+
+/// Starts showing a screen, or all of them for "all".
+fn OpenScreenFeed(display sharinghost.Display, output String) Option<ScreenFeed> {
+    const feed = ScreenFeed { Id = sinty.NewStateId() }
+    const key = format.U64(feed.Id)
+    feeds.Edit(fn(&table col.Map<feedState>) void capture(key, output) {
+        table.Set(key, feedState {
+            grabber = .None output = text.Copy(output) width = 0 height = 0 ready = false stopped = false
+            picture = .None waiters = col.NewVec<fibers.Fiber>()
+        })
+    })
+    const started = display.CaptureScreen(if output == allScreens() { "" } else { text.Copy(output) }, true,
+        fn(frame sharinghost.Frame, damage col.Vec<i32>) void capture(feed) { feed.frameArrived(frame, damage) },
+        fn() void capture(feed) { feed.captureStopped() })
+    const capturing = started else {
+        feed.Close()
+        return .None
+    }
+    feed.change(fn(&state feedState) void capture(capturing) { state.grabber = .Some(capturing) })
+    .Some(feed)
+}

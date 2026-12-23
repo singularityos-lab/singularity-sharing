@@ -1,0 +1,149 @@
+package main
+
+import keyfile
+import sinty.i18n
+import sit.gio as gio
+import std.io
+import std.text
+import texts
+
+fn tr(message String) String { i18n.TrIn("singularity-sharing", message) }
+
+fn warn(message String) void { discard io.WriteStderrText("singularity-sharing: " + message + "\n") }
+
+/// Writes a message to the log of the service.
+fn say(message String) void { discard io.WriteStderrText("singularity-sharing: " + message + "\n") }
+
+/// Writes a message that only shows when G_MESSAGES_DEBUG asks for it.
+fn trace(message String) void {
+    const wanted = gio.Getenv("G_MESSAGES_DEBUG")
+    if wanted == "all" || text.Contains(wanted, "singularity-sharing") { say(message) }
+}
+
+fn configFileName() String { "singularity/sharing.conf" }
+
+/// The settings of the administrator, read from the first sharing.conf found.
+struct Config {
+    file keyfile.KeyFile
+    /// Holds the path of the file read; empty when there is none.
+    SourcePath String
+
+    /// Returns a trimmed value, or the fallback when the key is missing.
+    fn GetString(self, group String, key String, fallback String) String {
+        if !self.file.HasGroup(group) || !self.file.HasKey(group, key) return text.Copy(fallback)
+        const value = self.file.String(group, key) else {
+            warn("[" + group + "] " + key + ": the value cannot be read")
+            return text.Copy(fallback)
+        }
+        texts.TrimSpace(value)
+    }
+
+    fn Backend(self, group String) String { texts.Lower(self.GetString(group, "Backend", "auto")) }
+}
+
+/// Lists the folders searched for the file, the installation prefix last.
+fn ConfigSearchDirs() texts.List {
+    var dirs = texts.NewList()
+    const listed = gio.Getenv("XDG_CONFIG_DIRS")
+    const parts = texts.Split(if listed == "" { "/etc/xdg" } else { listed }, 58)
+    var index = 0
+    while index < parts.Len() {
+        const dir = parts.At(index)
+        if dir != "" { dirs.Append(text.Copy(dir)) }
+        index += 1
+    }
+    dirs.Append(installedDirectory("etc", "/etc"))
+    dirs
+}
+
+/// Returns a folder next to the libexec folder of this program, or the fallback when it does not exist.
+fn installedDirectory(name String, fallback String) String {
+    const program = gio.FileReadLink("/proc/self/exe") else { return text.Copy(fallback) }
+    const prefix = gio.PathDirname(gio.PathDirname(program))
+    if prefix == "/usr" && name == "etc" { return "/etc" }
+    const place = gio.BuildFilename(prefix, name)
+    if gio.FileTest(place, gio.FileTestIsDir()) { place } else { text.Copy(fallback) }
+}
+
+/// Reads one file; an unreadable one gives an empty configuration.
+fn ConfigFromFile(path String) Config {
+    const content = gio.ReadTextFile(path, 1048576) else {
+        warn("Cannot read " + path)
+        return Config { file = keyfile.New() SourcePath = "" }
+    }
+    const parsed = keyfile.Parse(content, keyfile.NoFlags()) else {
+        warn("Cannot read " + path)
+        return Config { file = keyfile.New() SourcePath = "" }
+    }
+    Config { file = parsed SourcePath = text.Copy(path) }
+}
+
+fn NewConfig() Config {
+    const dirs = ConfigSearchDirs()
+    var index = 0
+    while index < dirs.Len() {
+        const path = gio.BuildFilename(dirs.At(index), configFileName())
+        index += 1
+        if !gio.FileTest(path, gio.FileTestIsRegular()) { continue }
+        const found = ConfigFromFile(path)
+        if found.SourcePath != "" return found
+    }
+    Config { file = keyfile.New() SourcePath = "" }
+}
+
+/// Finds a program by name or path; empty when it cannot run.
+fn FindProgram(command String) String {
+    if command == "" return ""
+    if text.StartsWith(command, "/") {
+        if gio.FileTest(command, gio.FileTestIsExecutable()) { return text.Copy(command) }
+        return ""
+    }
+    gio.FindProgramInPath(command)
+}
+
+fn HostName() String {
+    const content = gio.ReadTextFile("/proc/sys/kernel/hostname", 4096) else { "" }
+    const name = texts.TrimSpace(content)
+    if name != "" return name
+    gio.GetHostName()
+}
+
+/// Returns the program that asks for consent.
+fn ConsentHelper() String {
+    const beside = gio.BuildFilename(installedDirectory("libexec", "/usr/libexec"), "singularity-portal-consent")
+    if gio.FileTest(beside, gio.FileTestIsExecutable()) { return beside }
+    const found = gio.FindProgramInPath("singularity-portal-consent")
+    if found != "" { found } else { beside }
+}
+
+/// Returns the private folder of the service, making it when needed.
+fn StateDir() String {
+    const dir = gio.BuildFilename3(gio.XdgUserDataDir(), "singularity", "sharing")
+    discard gio.MkdirWithParents(dir, 448)
+    dir
+}
+
+@threadlocal
+var sharingSettings Option<gio.Settings> = .None
+
+/// Returns the settings of the service.
+fn SharingSettings() gio.Settings {
+    const known = sharingSettings.With(fn(held Option<gio.Settings>) Option<gio.Settings> { shareSettings(held) })
+    match known {
+        Some(settings): settings
+        None: {
+            const fresh = gio.NewSettings("dev.sinty.sharing")
+            const kept = fresh.Share()
+            var pending Option<gio.Settings> = .Some(kept)
+            sharingSettings.Edit(fn(&held Option<gio.Settings>) void capture(&pending) { held = replace pending with .None })
+            fresh
+        }
+    }
+}
+
+fn shareSettings(held Option<gio.Settings>) Option<gio.Settings> {
+    match held {
+        Some(settings): .Some(settings.Share())
+        None: .None
+    }
+}

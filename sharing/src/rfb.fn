@@ -1,0 +1,781 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.fibers
+import sinty.numeric as num
+import sinty.sharinghost
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn inputLimit() i32 { 4194304 }
+
+struct sessionState {
+    stream sharinghost.Stream
+    peer String
+    control bool
+    clipboard bool
+    started i64
+    active bool
+    closed bool
+    ended bool
+    screen String
+    sent u64
+    encoding i32
+    extended bool
+    input num.Octets
+    taken i32
+    reader Option<fibers.Fiber>
+    flusher Option<fibers.Fiber>
+    armed bool
+    encoder own sharinghost.Encoder
+    format sharinghost.PixelFormat
+    desktopSize bool
+    wanted bool
+    x i32
+    y i32
+    width i32
+    height i32
+    dirty Option<DirtyTiles>
+    resized bool
+    buttons i32
+    feed Option<ScreenFeed>
+    clientCaps u32
+    capsSent bool
+    hostText String
+    question Option<sinty.CommandProcess>
+}
+
+@threadlocal
+var sessions col.Map<sessionState> = col.NewMap<sessionState>()
+
+/// What the settings page and the bus tell about a session.
+struct SessionInfo {
+    Id u32
+    Peer String
+    Control bool
+    Clipboard bool
+    Active bool
+    Started i64
+    Screen String
+    Sent u64
+}
+
+/// One viewer: its handshake, its messages and the updates it gets.
+struct RfbConnection {
+    Id u32
+
+    fn key(self) String { format.U32(self.Id) }
+
+    fn change(self, apply fn(&sessionState) void) void {
+        const key = self.key()
+        sessions.Edit(fn(&table col.Map<sessionState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// Describes the session.
+    fn Info(self) SessionInfo {
+        var info = SessionInfo {
+            Id = self.Id Peer = "" Control = false Clipboard = false Active = false Started = 0 Screen = "" Sent = 0
+        }
+        self.change(fn(&state sessionState) void capture(&info) {
+            info.Peer = text.Copy(state.peer)
+            info.Control = state.control
+            info.Clipboard = state.clipboard
+            info.Active = state.active
+            info.Started = state.started
+            info.Screen = text.Copy(state.screen)
+            info.Sent = state.sent
+        })
+        info
+    }
+
+    /// Tells whether the session shows this feed.
+    fn Uses(self, feed u64) bool {
+        var uses = false
+        self.change(fn(&state sessionState) void capture(feed, &uses) {
+            const shown = state.feed else { return }
+            uses = shown.Id == feed
+        })
+        uses
+    }
+
+    fn shown(self) Option<ScreenFeed> {
+        var feed Option<ScreenFeed> = .None
+        self.change(fn(&state sessionState) void capture(&feed) { feed = state.feed })
+        feed
+    }
+
+    fn isClosed(self) bool {
+        var closed = true
+        self.change(fn(&state sessionState) void capture(&closed) { closed = state.closed })
+        closed
+    }
+
+    fn arrived(self, data bytes.Bytes) void {
+        var waiting = false
+        var stream Option<sharinghost.Stream> = .None
+        self.change(fn(&state sessionState) void capture(data, &waiting, &stream) {
+            discard state.input.AppendBytes(data)
+            if state.input.Len() - state.taken > inputLimit() { stream = .Some(state.stream) }
+            match replace state.reader with .None {
+                Some(fiber): {
+                    waiting = true
+                    fiber.Resume()
+                }
+                None: {}
+            }
+        })
+        const full = stream else { return }
+        full.Pause()
+    }
+
+    fn lost(self) void {
+        self.change(fn(&state sessionState) void {
+            state.ended = true
+            match replace state.reader with .None {
+                Some(fiber): fiber.Resume()
+                None: {}
+            }
+        })
+    }
+
+    /// Waits for as many bytes; the problem is empty when the other side went away.
+    fn take(self, size i32) Result<num.Octets, String> {
+        while true {
+            var data Option<num.Octets> = .None
+            var over = true
+            var stream Option<sharinghost.Stream> = .None
+            self.change(fn(&state sessionState) void capture(size, &data, &over, &stream) {
+                if state.closed { return }
+                const waiting = state.input.Len() - state.taken
+                if waiting >= size {
+                    data = .Some(state.input.Slice(state.taken, size))
+                    state.taken += size
+                    if state.taken == state.input.Len() {
+                        state.input = num.NewOctets(0)
+                        state.taken = 0
+                    }
+                    if waiting > inputLimit() { stream = .Some(state.stream) }
+                    return
+                }
+                over = state.ended
+                if state.taken > 0 {
+                    state.input = state.input.Slice(state.taken, waiting)
+                    state.taken = 0
+                }
+            })
+            match stream {
+                Some(full): full.Resume()
+                None: {}
+            }
+            match replace data with .None {
+                Some(found): { return .Ok(found) }
+                None: {}
+            }
+            if over { return .Err("") }
+            const waiter = fibers.Current()
+            self.change(fn(&state sessionState) void capture(waiter) { state.reader = .Some(waiter.Clone()) })
+            fibers.Pause()
+        }
+        .Err("")
+    }
+
+    fn takeU32(self) Result<u32, String> {
+        const data = self.take(4) else problem { return .Err(problem) }
+        .Ok(Get32(data, 0))
+    }
+
+    fn send(self, buffer num.Octets) void { self.sendBytes(bytesOf(buffer)) }
+
+    fn sendBytes(self, data bytes.Bytes) void {
+        const size = data.Len() else { 0 }
+        var stream Option<sharinghost.Stream> = .None
+        var arm = false
+        self.change(fn(&state sessionState) void capture(size, &stream, &arm) {
+            if state.closed { return }
+            state.sent += size
+            stream = .Some(state.stream)
+            arm = !state.armed
+            state.armed = true
+        })
+        const output = stream else { return }
+        output.Write(data)
+        if !arm { return }
+        const session = RfbConnection { Id = self.Id }
+        output.OnDrained(fn() void capture(session) { session.drained() })
+    }
+
+    fn drained(self) void {
+        self.change(fn(&state sessionState) void {
+            state.armed = false
+            match replace state.flusher with .None {
+                Some(fiber): fiber.Resume()
+                None: {}
+            }
+        })
+        self.tryUpdate()
+    }
+
+    /// Waits until everything has been sent.
+    fn flush(self) void {
+        var waits = false
+        const waiter = fibers.Current()
+        self.change(fn(&state sessionState) void capture(waiter, &waits) {
+            if state.closed || !state.armed { return }
+            waits = true
+            state.flusher = .Some(waiter.Clone())
+        })
+        if waits { fibers.Pause() }
+    }
+
+    /// Runs the session from the first greeting to its end.
+    fn Run(self) void {
+        const greeted = self.handshake()
+        match greeted {
+            Ok: {
+                match self.loop() {
+                    Ok: {}
+                    Err(problem): self.note(problem)
+                }
+            }
+            Err(problem): self.note(problem)
+        }
+        self.Close()
+        const key = self.key()
+        sessions.Edit(fn(&table col.Map<sessionState>) void capture(key) { discard table.Remove(key) })
+    }
+
+    fn note(self, problem String) void {
+        if problem == "" { return }
+        say("Remote Desktop connection from " + self.Info().Peer + " ended: " + problem)
+    }
+
+    fn fail(self, reason String) String {
+        var buffer = num.NewOctets(0)
+        Put32(&buffer, 1)
+        putText(&buffer, reason)
+        self.send(buffer)
+        self.flush()
+        text.Copy(reason)
+    }
+
+    fn handshake(self) Result<void, String> {
+        var hello = num.NewOctets(0)
+        hello.AppendText("RFB 003.008\n")
+        self.send(hello)
+        const greeting = self.take(12) else problem { return .Err(problem) }
+        const version = TextOf(greeting)
+        if !text.StartsWith(version, "RFB 003.") { return .Err("not a VNC client") }
+        if leadingNumber(texts.Slice(version, 8, 11)) < 7 {
+            var refusal = num.NewOctets(0)
+            Put32(&refusal, 0)
+            putText(&refusal, "This computer requires an encrypted connection")
+            self.send(refusal)
+            self.flush()
+            return .Err("client too old")
+        }
+        self.send(Octets([1, securityVencrypt()]))
+        const security = self.take(1) else problem { return .Err(problem) }
+        if security.At(0) != securityVencrypt() { return .Err("security type refused") }
+
+        self.send(Octets([0, 2]))
+        const accepted = self.take(2) else problem { return .Err(problem) }
+        if accepted.At(0) != 0 || accepted.At(1) != 2 {
+            self.send(Octets([1]))
+            self.flush()
+            return .Err("VeNCrypt version refused")
+        }
+        self.send(Octets([0]))
+
+        const plain = HasUnattendedPassword()
+        var offer = Octets([if plain { 2 } else { 1 }])
+        if plain { Put32(&offer, vencryptX509Plain()) }
+        Put32(&offer, vencryptX509None())
+        self.send(offer)
+        const chosen = self.takeU32() else problem { return .Err(problem) }
+        if chosen != vencryptX509None() && !(plain && chosen == vencryptX509Plain()) {
+            self.send(Octets([0]))
+            self.flush()
+            return .Err("VeNCrypt subtype " + format.U32(chosen) + " refused")
+        }
+        if !self.secure() { return .Err("the TLS handshake failed") }
+
+        var trusted = false
+        if chosen == vencryptX509Plain() {
+            const userSize = self.takeU32() else problem { return .Err(problem) }
+            const passwordSize = self.takeU32() else problem { return .Err(problem) }
+            if userSize > 1024 || passwordSize > 1024 { return .Err("credentials too long") }
+            const user = self.take(sizeOfField(userSize)) else problem { return .Err(problem) }
+            const password = self.take(sizeOfField(passwordSize)) else problem { return .Err(problem) }
+            trusted = CheckPassword(TextOf(user), TextOf(password))
+        }
+        const agreed = self.agree(trusted) else problem { return .Err(problem) }
+        discard agreed
+        self.begin()
+    }
+
+    fn secure(self) bool {
+        var stream Option<sharinghost.Stream> = .None
+        self.change(fn(&state sessionState) void capture(&stream) { if !state.closed { stream = .Some(state.stream) } })
+        const plain = stream else { return false }
+        plain.Pause()
+        self.send(Octets([1]))
+        self.flush()
+        fibers.Await<bool>(fn(answer fibers.Answer<bool>) void capture(plain) {
+            const give = answer.Clone()
+            StartSessionTls(plain, fn(worked bool) void capture($give) { give.Give(worked) })
+        })
+    }
+
+    fn agree(self, trusted bool) Result<bool, String> {
+        const standard = DefaultScreen()
+        if trusted {
+            const screen = ResolveScreen(standard)
+            const control = DefaultControl()
+            self.change(fn(&state sessionState) void capture(screen, control) {
+                state.control = control
+                state.clipboard = true
+                state.screen = text.Copy(screen)
+            })
+        } else {
+            const answer = RequestConsent(RfbConnection { Id = self.Id }) else {
+                return .Err(self.fail("Another connection is waiting for an answer. Try again later."))
+            }
+            if !answer.Allowed { return .Err(self.fail("The person at the computer did not allow the connection.")) }
+            const screen = ResolveScreen(if answer.Screen != "" { answer.Screen } else { standard })
+            const control = answer.Control
+            const clipboard = answer.Clipboard
+            self.change(fn(&state sessionState) void capture(screen, control, clipboard) {
+                state.control = control
+                state.clipboard = clipboard
+                state.screen = text.Copy(screen)
+            })
+        }
+        var done = num.NewOctets(0)
+        Put32(&done, 0)
+        self.send(done)
+        const shared = self.take(1) else problem { return .Err(problem) }
+        discard shared
+        .Ok(true)
+    }
+
+    fn begin(self) Result<void, String> {
+        const feed = FeedFor(self.Info().Screen) else {
+            return .Err(self.fail("The screen of this computer cannot be captured."))
+        }
+        self.change(fn(&state sessionState) void capture(feed) { if !state.closed { state.feed = .Some(feed) } })
+        const framed = feed.WaitForFrame()
+        if self.isClosed() { return .Err("") }
+        if !framed { return .Err(self.fail("The screen of this computer cannot be captured.")) }
+        const width = feed.Width()
+        const height = feed.Height()
+        var tiles = NewDirtyTiles(width, height)
+        tiles.MarkAll()
+        var pending Option<DirtyTiles> = .Some(tiles)
+        var start = num.NewOctets(0)
+        Put16(&start, width)
+        Put16(&start, height)
+        self.change(fn(&state sessionState) void capture(&pending, &start) {
+            state.dirty = replace pending with .None
+            writePixelFormat(&start, state.format)
+        })
+        putText(&start, HostName())
+        self.send(start)
+        const now = gio.GetRealTime() / 1000000
+        self.change(fn(&state sessionState) void capture(now) {
+            state.started = now
+            state.active = true
+        })
+        SessionAuthorized(self.Info())
+        .Ok
+    }
+
+    fn loop(self) Result<void, String> {
+        while !self.isClosed() {
+            const kind = self.take(1) else problem { return .Err(problem) }
+            match self.handle(kind.At(0)) {
+                Ok: {}
+                Err(problem): { return .Err(problem) }
+            }
+        }
+        .Ok
+    }
+
+    fn handle(self, kind i32) Result<void, String> {
+        if kind == 0 {
+            const data = self.take(19) else problem { return .Err(problem) }
+            const wanted = ParsePixelFormat(data.Slice(3, 16)) else { return .Err("unsupported pixel format") }
+            self.change(fn(&state sessionState) void capture(wanted) {
+                state.format = wanted
+                state.encoder.SetFormat(wanted)
+                markAll(&state)
+            })
+            return .Ok
+        }
+        if kind == 2 {
+            const head = self.take(3) else problem { return .Err(problem) }
+            const count = Get16(head, 1)
+            const list = self.take(count * 4) else problem { return .Err(problem) }
+            self.setEncodings(list, count)
+            return .Ok
+        }
+        if kind == 3 {
+            const request = self.take(9) else problem { return .Err(problem) }
+            self.change(fn(&state sessionState) void capture(request) {
+                state.x = Get16(request, 1)
+                state.y = Get16(request, 3)
+                state.width = Get16(request, 5)
+                state.height = Get16(request, 7)
+                if request.At(0) == 0 && state.dirty.IsSome() {
+                    state.encoder.Invalidate()
+                    markAll(&state)
+                }
+                state.wanted = true
+            })
+            self.tryUpdate()
+            return .Ok
+        }
+        if kind == 4 {
+            const pressed = self.take(7) else problem { return .Err(problem) }
+            if self.Info().Control { KeyEvent(Get32(pressed, 3), pressed.At(0) != 0) }
+            return .Ok
+        }
+        if kind == 5 {
+            const moved = self.take(5) else problem { return .Err(problem) }
+            if self.Info().Control { self.pointerEvent(moved.At(0), Get16(moved, 1), Get16(moved, 3)) }
+            return .Ok
+        }
+        if kind == 6 { return self.cutText() }
+        .Err("unknown message " + format.I32(kind))
+    }
+
+    fn cutText(self) Result<void, String> {
+        const head = self.take(7) else problem { return .Err(problem) }
+        const length = Get32(head, 3)
+        if length >= 2147483648 {
+            const size = 4294967296 - u64.From(length)
+            if size < 4 || size > u64.From(maxCutText()) { return .Err("clipboard message too long") }
+            const room = i32.From(size) else { 0 }
+            const payload = self.take(room) else problem { return .Err(problem) }
+            var extended = false
+            self.change(fn(&state sessionState) void capture(&extended) { extended = state.extended })
+            if extended { self.clipboardMessage(payload) }
+            return .Ok
+        }
+        if length > maxCutText() { return .Err("cut text too long") }
+        const content = self.take(sizeOfField(length)) else problem { return .Err(problem) }
+        if self.Info().Clipboard { ClientCutText(self.Id, Latin1ToUtf8(content)) }
+        .Ok
+    }
+
+    fn setEncodings(self, list num.Octets, count i32) void {
+        var desktopSize = false
+        var copyRect = false
+        var extended = false
+        var chosen = -1
+        var index = 0
+        while index < count {
+            const encoding = signed32(Get32(list, index * 4))
+            index += 1
+            if encoding == encodingDesktopSize() { desktopSize = true }
+            if encoding == encodingCopyRect() { copyRect = true }
+            if encoding == encodingClipboard() { extended = true }
+            if chosen < 0 && (encoding == encodingZrle() || encoding == encodingRaw()) { chosen = encoding }
+        }
+        const picked = if chosen < 0 { encodingRaw() } else { chosen }
+        var tell = false
+        self.change(fn(&state sessionState) void capture(desktopSize, copyRect, extended, picked, &tell) {
+            state.desktopSize = desktopSize
+            state.encoding = picked
+            state.encoder.SetEncodings(picked, copyRect)
+            state.extended = extended
+            tell = extended && state.clipboard && !state.capsSent
+            if tell { state.capsSent = true }
+        })
+        trace("Remote Desktop session " + format.U32(self.Id) + " uses encoding " + format.I32(picked) + ", copy rect " +
+            yesNo(copyRect) + ", extended clipboard " + yesNo(extended))
+        if !tell { return }
+        var sizes = num.NewOctets(0)
+        Put32(&sizes, maxCutText())
+        self.sendClipboard(clipCaps() | clipText() | clipRequest() | clipPeek() | clipNotify() | clipProvide(), sizes)
+    }
+
+    fn sendClipboard(self, flags u32, body num.Octets) void {
+        var buffer = Octets([3, 0, 0, 0])
+        Put32(&buffer, unsigned32(0 - (4 + body.Len())))
+        Put32(&buffer, flags)
+        buffer.AppendRange(body, 0, body.Len())
+        self.send(buffer)
+    }
+
+    fn provideText(self, content String) void {
+        match PackClipboardText(content) {
+            Ok(packed): self.sendClipboard(clipProvide() | clipText(), packed)
+            Err(problem): warn("Cannot send the clipboard: " + problem)
+        }
+    }
+
+    fn clipboardMessage(self, payload num.Octets) void {
+        const flags = Get32(payload, 0)
+        var allowed = false
+        var held = ""
+        self.change(fn(&state sessionState) void capture(flags, &allowed, &held) {
+            allowed = state.clipboard
+            held = text.Copy(state.hostText)
+            if allowed && (flags & clipCaps()) != 0 { state.clientCaps = flags }
+        })
+        if !allowed || (flags & clipCaps()) != 0 { return }
+        const plain = (flags & clipText()) != 0
+        if (flags & clipRequest()) != 0 && plain { self.provideText(held) }
+        if (flags & clipPeek()) != 0 {
+            self.sendClipboard(clipNotify() | (if held != "" { clipText() } else { 0 }), num.NewOctets(0))
+        }
+        if (flags & clipNotify()) != 0 && plain { self.sendClipboard(clipRequest() | clipText(), num.NewOctets(0)) }
+        if (flags & clipProvide()) == 0 || !plain { return }
+        match UnpackClipboardText(payload.Slice(4, payload.Len() - 4)) {
+            Ok(found): {
+                const content = found else { return }
+                self.change(fn(&state sessionState) void capture(content) { state.hostText = text.Copy(content) })
+                ClientCutText(self.Id, content)
+            }
+            Err(problem): say("Remote Desktop session " + format.U32(self.Id) + " sent a damaged clipboard: " + problem)
+        }
+    }
+
+    fn pointerEvent(self, mask i32, x i32, y i32) void {
+        match self.shown() {
+            Some(feed): feed.Pointer(x, y)
+            None: {}
+        }
+        var held = 0
+        self.change(fn(&state sessionState) void capture(mask, &held) {
+            held = state.buttons
+            state.buttons = mask
+        })
+        var bit = 0
+        var weight = 1
+        while bit < 8 {
+            const now = (mask / weight) % 2 == 1
+            const before = (held / weight) % 2 == 1
+            if now != before {
+                if bit >= 3 && bit <= 6 {
+                    if now { ScrollPointer(if bit <= 4 { 0 } else { 1 }, if bit == 3 || bit == 5 { -1 } else { 1 }) }
+                } else {
+                    const code = ButtonCode(bit)
+                    if code != 0 { PressPointer(code, now) }
+                }
+            }
+            bit += 1
+            weight *= 2
+        }
+    }
+
+    /// Notes what changed in the picture and sends it when the viewer has asked.
+    fn FrameDamaged(self, damage col.Vec<i32>) void {
+        const feed = self.shown() else { return }
+        const width = feed.Width()
+        const height = feed.Height()
+        var stop = false
+        var known = false
+        self.change(fn(&state sessionState) void capture(width, height, damage, &stop, &known) {
+            if !state.active { return }
+            const held = replace state.dirty with .None else { return }
+            var tiles = held
+            known = true
+            if tiles.Width != width || tiles.Height != height {
+                tiles = NewDirtyTiles(width, height)
+                tiles.MarkAll()
+                state.encoder.Invalidate()
+                state.resized = true
+                stop = !state.desktopSize
+            } else {
+                var index = 0
+                while index + 3 < damage.Len() {
+                    tiles.Mark(col.At(damage, index), col.At(damage, index + 1), col.At(damage, index + 2), col.At(damage, index + 3))
+                    index += 4
+                }
+            }
+            state.dirty = .Some(tiles)
+        })
+        if stop {
+            self.Close()
+            return
+        }
+        if known { self.tryUpdate() }
+    }
+
+    fn tryUpdate(self) void {
+        const feed = self.shown() else { return }
+        const width = feed.Width()
+        const height = feed.Height()
+        const frame = feed.Picture() else { return }
+        var message Option<own bytes.Bytes> = .None
+        self.change(fn(&state sessionState) void capture(frame, width, height, &message) {
+            if !state.active || state.closed || !state.wanted || state.armed || state.dirty.IsNone() { return }
+            if state.resized {
+                state.resized = false
+                state.wanted = false
+                state.x = 0
+                state.y = 0
+                state.width = width
+                state.height = height
+                message = .Some(sizeMessage(width, height))
+                return
+            }
+            const rects = takeRects(&state)
+            if rects.Len() == 0 { return }
+            message = state.encoder.Encode(frame, rects)
+            if message.IsSome() { state.wanted = false }
+        })
+        const update = replace message with .None else { return }
+        self.sendBytes(update)
+    }
+
+    /// Tells the viewer about a new clipboard.
+    fn SendCutText(self, content String) void {
+        var allowed = false
+        var extended = false
+        var caps u32 = 0
+        self.change(fn(&state sessionState) void capture(content, &allowed, &extended, &caps) {
+            allowed = state.active && state.clipboard
+            if !allowed { return }
+            state.hostText = text.Copy(content)
+            extended = state.extended
+            caps = state.clientCaps
+        })
+        if !allowed { return }
+        if extended {
+            if (caps & clipNotify()) != 0 || caps == 0 {
+                self.sendClipboard(clipNotify() | clipText(), num.NewOctets(0))
+            } else {
+                self.provideText(content)
+            }
+            return
+        }
+        const plain = Utf8ToLatin1(content)
+        var buffer = Octets([3, 0, 0, 0])
+        Put32(&buffer, unsigned32(plain.Len()))
+        buffer.AppendRange(plain, 0, plain.Len())
+        self.send(buffer)
+    }
+
+    /// Keeps the running question, which ends when the viewer goes away.
+    fn KeepQuestion(self, process Option<sinty.CommandProcess>) void {
+        var pending = process
+        self.change(fn(&state sessionState) void capture(&pending) { state.question = replace pending with .None })
+    }
+
+    /// Ends the session.
+    fn Close(self) void {
+        var stream Option<sharinghost.Stream> = .None
+        self.change(fn(&state sessionState) void capture(&stream) {
+            if state.closed { return }
+            stream = .Some(state.stream)
+            state.closed = true
+            state.active = false
+            wakeFiber(replace state.reader with .None)
+            wakeFiber(replace state.flusher with .None)
+            match replace state.question with .None {
+                Some(process): process.ForceExit()
+                None: {}
+            }
+        })
+        const open = stream else { return }
+        open.Close()
+        const info = self.Info()
+        self.change(fn(&state sessionState) void { state.feed = .None })
+        SessionFinished(info)
+    }
+}
+
+fn wakeFiber(fiber Option<fibers.Fiber>) void {
+    match fiber {
+        Some(found): found.Resume()
+        None: {}
+    }
+}
+
+fn markAll(&state sessionState) void {
+    const held = replace state.dirty with .None else { return }
+    var tiles = held
+    tiles.MarkAll()
+    state.dirty = .Some(tiles)
+}
+
+fn takeRects(&state sessionState) col.Vec<i32> {
+    const held = replace state.dirty with .None else { return col.NewVec<i32>() }
+    var tiles = held
+    const rects = tiles.Take(state.x, state.y, state.width, state.height)
+    state.dirty = .Some(tiles)
+    rects
+}
+
+fn sizeMessage(width i32, height i32) own bytes.Bytes {
+    var buffer = Octets([0, 0])
+    Put16(&buffer, 1)
+    Put16(&buffer, 0)
+    Put16(&buffer, 0)
+    Put16(&buffer, width)
+    Put16(&buffer, height)
+    Put32(&buffer, unsigned32(encodingDesktopSize()))
+    bytesOf(buffer)
+}
+
+fn putText(&buffer num.Octets, content String) void {
+    const size = u32.From(text.ByteLen(content)) else { 0 }
+    Put32(&buffer, size)
+    buffer.AppendText(content)
+}
+
+fn sizeOfField(size u32) i32 {
+    const room = i32.From(size) else { 0 }
+    room
+}
+
+fn leadingNumber(value String) i32 {
+    var number = 0
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const digit = i32.From(texts.ByteAt(value, at)) else { 0 }
+        if digit < 48 || digit > 57 { return number }
+        number = number * 10 + digit - 48
+        at += 1
+    }
+    number
+}
+
+fn yesNo(value bool) String { if value { "yes" } else { "no" } }
+
+/// Lists the sessions that are open or being set up.
+fn OpenSessions() col.Vec<RfbConnection> {
+    var list = col.NewVec<RfbConnection>()
+    sessions.With(fn(table col.Map<sessionState>) void capture(&list) {
+        table.Each(fn(key String, state sessionState) void capture(&list) {
+            if state.closed { return }
+            const id = texts.ParseUnsigned(key, 10, 32) else { return }
+            const short = u32.From(id) else { return }
+            list.Push(RfbConnection { Id = short })
+        })
+    })
+    list
+}
+
+/// Takes over a connection; call Run on the result in a fiber.
+fn NewRfbConnection(id u32, stream sharinghost.Stream, peer String) RfbConnection {
+    const session = RfbConnection { Id = id }
+    const key = session.key()
+    sessions.Edit(fn(&table col.Map<sessionState>) void capture(key, stream, peer) {
+        table.Set(key, sessionState {
+            stream = stream peer = text.Copy(peer) control = false clipboard = false started = 0 active = false closed = false
+            ended = false screen = allScreens() sent = 0 encoding = encodingRaw() extended = false input = num.NewOctets(0) taken = 0
+            reader = .None flusher = .None armed = false encoder = sharinghost.NewEncoder() format = DefaultPixelFormat()
+            desktopSize = false wanted = false x = 0 y = 0 width = 0 height = 0 dirty = .None resized = false buttons = 0
+            feed = .None clientCaps = 0 capsSent = false hostText = "" question = .None
+        })
+    })
+    stream.OnData(fn(data bytes.Bytes) void capture(session) { session.arrived(data) }, fn() void capture(session) { session.lost() })
+    session
+}

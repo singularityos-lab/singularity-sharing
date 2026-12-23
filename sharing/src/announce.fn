@@ -1,0 +1,316 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.fibers
+import sinty.services
+import sit
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn RemoteDesktopService() String { "_rfb._tcp" }
+
+fn FileSharingService() String { "_webdav._tcp" }
+
+fn profilePollSeconds() u32 { 10 }
+
+fn avahiName() String { "org.freedesktop.Avahi" }
+
+struct announcedService {
+    port u32
+    name String
+    records texts.List
+}
+
+struct announceState {
+    choice String
+    backend String
+    detected bool
+    present bool
+    home bool
+    published texts.List
+    wanted col.Map<announcedService>
+    current col.Map<String>
+    groups col.Map<String>
+    poll u32
+    syncing bool
+    again bool
+    changed sinty.Handlers
+}
+
+@threadlocal
+var announcements announceState = announceState {
+    choice = "auto" backend = "" detected = false present = false home = true published = texts.NewList()
+    wanted = col.NewMap<announcedService>() current = col.NewMap<String>() groups = col.NewMap<String>()
+    poll = 0 syncing = false again = false changed = sinty.NewHandlers()
+}
+
+/// Sets which program announces services: auto, avahi or none.
+fn PrepareAnnouncements(choice String, $changed fn() void) void {
+    var pending Option<fn() void> = .Some(changed)
+    announcements.Edit(fn(&state announceState) void capture(choice, &pending) {
+        state.choice = text.Copy(choice)
+        const run = replace pending with .None else { return }
+        discard state.changed.Add($run)
+    })
+}
+
+/// Names the program that announces services; empty when there is none.
+fn AnnounceBackend() String { announcements.With(fn(state announceState) String { text.Copy(state.backend) }) }
+
+/// Tells whether the network is a trusted one.
+fn AnnounceHome() bool { announcements.With(fn(state announceState) bool { state.home }) }
+
+/// Lists the services that are announced now.
+fn AnnouncedServices() texts.List { announcements.With(fn(state announceState) texts.List { state.published.Copy() }) }
+
+fn callAvahi(path String, iface String, method String, parameters sinty.Variant, limit i32) Result<sinty.Variant, String> {
+    callSystem(avahiName(), path, iface, method, parameters, limit)
+}
+
+fn callSystem(name String, path String, iface String, method String, parameters sinty.Variant, limit i32) Result<sinty.Variant, String> {
+    const bus = sinty.SystemBus() else { return .Err("no system bus") }
+    fibers.Await<Result<sinty.Variant, String>>(
+        fn(answer fibers.Answer<Result<sinty.Variant, String>>) void capture(bus, name, path, iface, method, parameters, limit) {
+            const give = answer.Clone()
+            bus.Call(name, path, iface, method, parameters, limit, fn(reply Option<sinty.Variant>, problem String) void capture($give) {
+                match reply {
+                    Some(value): give.Give(.Ok(value.Copy()))
+                    None: give.Give(.Err(text.Copy(problem)))
+                }
+            })
+        })
+}
+
+fn busName() String { "org.freedesktop.DBus" }
+
+fn avahiAvailable() bool {
+    const owned = callSystem(busName(), "/org/freedesktop/DBus", busName(), "NameHasOwner",
+        sinty.VariantTuple1(sinty.VariantText(avahiName())), 2000) else { return false }
+    if owned.At(0).Bool() { return true }
+    const known = callSystem(busName(), "/org/freedesktop/DBus", busName(), "ListActivatableNames", sinty.VariantTuple0(), 2000) else {
+        return false
+    }
+    const names = known.At(0)
+    var index = 0
+    while index < names.Len() {
+        if names.At(index).Text() == avahiName() { return true }
+        index += 1
+    }
+    false
+}
+
+fn publishService(kind String, offer announcedService) Result<void, String> {
+    withdrawService(kind)
+    const reply = callAvahi("/", "org.freedesktop.Avahi.Server", "EntryGroupNew", sinty.VariantTuple0(), 5000) else problem {
+        return .Err(problem)
+    }
+    const path = reply.At(0).Text()
+    var records = sinty.NewVariantBuilder("aay")
+    var index = 0
+    while index < offer.records.Len() {
+        records.Add(sinty.VariantByteString(bytes.FromText(offer.records.At(index))))
+        index += 1
+    }
+    var parameters = sinty.NewVariantBuilder("(iiussssqaay)")
+    parameters.Add(sinty.VariantInt32(-1))
+    parameters.Add(sinty.VariantInt32(-1))
+    parameters.Add(sinty.VariantUint32(0))
+    parameters.Add(sinty.VariantText(offer.name))
+    parameters.Add(sinty.VariantText(kind))
+    parameters.Add(sinty.VariantText(""))
+    parameters.Add(sinty.VariantText(""))
+    parameters.Add(sinty.VariantUint16(offer.port))
+    parameters.Add(records.End())
+    const added = callAvahi(path, "org.freedesktop.Avahi.EntryGroup", "AddService", parameters.End(), 5000) else problem {
+        return .Err(problem)
+    }
+    discard added
+    const done = callAvahi(path, "org.freedesktop.Avahi.EntryGroup", "Commit", sinty.VariantTuple0(), 5000) else problem {
+        return .Err(problem)
+    }
+    discard done
+    announcements.Edit(fn(&state announceState) void capture(kind, path) { state.groups.Set(text.Copy(kind), text.Copy(path)) })
+    .Ok
+}
+
+fn withdrawService(kind String) void {
+    const held = announcements.Edit(fn(&state announceState) Option<String> capture(kind) { state.groups.Remove(kind) })
+    const path = held else { return }
+    match callAvahi(path, "org.freedesktop.Avahi.EntryGroup", "Free", sinty.VariantTuple0(), 5000) {
+        Ok(_): {}
+        Err(problem): trace("Cannot withdraw " + kind + ": " + problem)
+    }
+}
+
+fn serviceKey(offer announcedService) String {
+    format.U32(offer.port) + "\n" + offer.name + "\n" + texts.Join(offer.records, "\n")
+}
+
+fn copyService(offer announcedService) announcedService {
+    announcedService { port = offer.port name = text.Copy(offer.name) records = offer.records.Copy() }
+}
+
+/// Announces a service, or stops when it is not active.
+fn SetAnnouncedService(kind String, active bool, port u32, name String, records texts.List) void {
+    announcements.Edit(fn(&state announceState) void capture(kind, active, port, name, records) {
+        if active {
+            state.wanted.Set(text.Copy(kind), announcedService { port = port name = text.Copy(name) records = records.Copy() })
+        } else {
+            discard state.wanted.Remove(kind)
+        }
+    })
+    fibers.Start(fn() void { syncAnnouncements() })
+}
+
+fn syncAnnouncements() void {
+    const free = announcements.Edit(fn(&state announceState) bool {
+        if state.syncing {
+            state.again = true
+            return false
+        }
+        state.syncing = true
+        true
+    })
+    if !free { return }
+    var more = true
+    while more {
+        announcements.Edit(fn(&state announceState) void { state.again = false })
+        syncOnce()
+        more = announcements.With(fn(state announceState) bool { state.again })
+    }
+    announcements.Edit(fn(&state announceState) void { state.syncing = false })
+}
+
+fn detectAvahi() bool {
+    const known = announcements.Edit(fn(&state announceState) bool {
+        const before = state.detected
+        state.detected = true
+        before
+    })
+    if known { return announcements.With(fn(state announceState) bool { state.present }) }
+    const choice = announcements.With(fn(state announceState) String { text.Copy(state.choice) })
+    if choice == "none" { return false }
+    const present = avahiAvailable()
+    if !present && choice == "avahi" { warn("Avahi is not running; services are not announced on the network") }
+    announcements.Edit(fn(&state announceState) void capture(present) {
+        state.present = present
+        state.backend = if present { "avahi" } else { "" }
+    })
+    present
+}
+
+fn homeNetwork() bool {
+    const status = services.FirewallManagerDefault().Refresh() else { return true }
+    match status.Profile {
+        Home: true
+        _: false
+    }
+}
+
+fn updatePoll(wanted bool) void {
+    const poll = announcements.With(fn(state announceState) u32 { state.poll })
+    if wanted == (poll != 0) { return }
+    var next u32 = 0
+    if wanted {
+        next = sit.AddTimeoutSeconds(sit.PriorityDefault(), profilePollSeconds(), fn() bool {
+            fibers.Start(fn() void { syncAnnouncements() })
+            true
+        })
+    } else {
+        discard sit.RemoveSource(poll)
+    }
+    const fresh = next
+    announcements.Edit(fn(&state announceState) void capture(fresh) { state.poll = fresh })
+}
+
+fn keysOf(table col.Map<String>) texts.List {
+    var keys = texts.NewList()
+    table.Each(fn(key String, value String) void capture(&keys) {
+        discard value
+        keys.Append(text.Copy(key))
+    })
+    keys
+}
+
+fn syncOnce() void {
+    const wanted = announcements.With(fn(state announceState) bool { state.wanted.Len() > 0 })
+    updatePoll(wanted)
+    const before = AnnounceHome()
+    const home = if wanted { homeNetwork() } else { before }
+    announcements.Edit(fn(&state announceState) void capture(home) { state.home = home })
+    const present = detectAvahi()
+    const running = announcements.With(fn(state announceState) texts.List { keysOf(state.current) })
+    var index = 0
+    while index < running.Len() {
+        const kind = running.At(index)
+        index += 1
+        const same = announcements.With(fn(state announceState) bool capture(kind) {
+            var now = ""
+            var then = ""
+            discard state.wanted.Visit(kind, fn(offer announcedService) void capture(&now) { now = serviceKey(offer) })
+            discard state.current.Visit(kind, fn(key String) void capture(&then) { then = text.Copy(key) })
+            now == then
+        })
+        if home && same { continue }
+        if present { withdrawService(kind) }
+        announcements.Edit(fn(&state announceState) void capture(kind) { discard state.current.Remove(kind) })
+        say("Stopped announcing " + kind)
+    }
+    if home && present { publishMissing() }
+    const changed = announcements.Edit(fn(&state announceState) bool {
+        const list = keysOf(state.current)
+        const different = texts.Join(list, ",") != texts.Join(state.published, ",")
+        state.published = list
+        different
+    })
+    if !changed && before == home { return }
+    var batch = announcements.Edit(fn(&state announceState) sinty.HandlerBatch { state.changed.Take() })
+    batch.Call()
+}
+
+fn publishMissing() void {
+    var kinds = texts.NewList()
+    var found = col.NewVec<announcedService>()
+    announcements.With(fn(state announceState) void capture(&kinds, &found) {
+        state.wanted.Each(fn(kind String, offer announcedService) void capture(state, &kinds, &found) {
+            if state.current.Has(kind) { return }
+            kinds.Append(text.Copy(kind))
+            found.Push(copyService(offer))
+        })
+    })
+    var index = 0
+    while index < kinds.Len() {
+        const kind = kinds.At(index)
+        const offer = found.RemoveAt(0)
+        index += 1
+        match publishService(kind, offer) {
+            Ok: {
+                const key = serviceKey(offer)
+                announcements.Edit(fn(&state announceState) void capture(kind, key) { state.current.Set(text.Copy(kind), text.Copy(key)) })
+                say("Announcing " + kind + " on port " + format.U32(offer.port))
+            }
+            Err(problem): warn("Cannot announce " + kind + ": " + problem)
+        }
+    }
+}
+
+/// Stops announcing everything.
+fn StopAnnouncements() void {
+    const running = announcements.Edit(fn(&state announceState) texts.List {
+        state.wanted.Clear()
+        const kinds = keysOf(state.current)
+        state.current.Clear()
+        kinds
+    })
+    updatePoll(false)
+    fibers.Start(fn() void capture($running) {
+        var index = 0
+        while index < running.Len() {
+            withdrawService(running.At(index))
+            index += 1
+        }
+    })
+}
