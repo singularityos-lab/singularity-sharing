@@ -14,7 +14,7 @@ import texts
 test "a pixel format is refused when it cannot be made" {
     expect(ParsePixelFormat(Octets([16, 16, 0, 0, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0])).IsNone())
     expect(ParsePixelFormat(Octets([24, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0])).IsNone())
-    const parsed = ParsePixelFormat(Octets([16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0])) else { return expect(false) }
+    const parsed = ParsePixelFormat(Octets([16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0])) else { panic("nothing came back") }
     expect(parsed.BitsPerPixel == 16 && parsed.GreenMax == 63 && parsed.RedShift == 11)
 }
 
@@ -30,7 +30,7 @@ test "clipboard text survives being packed" {
     const content = "Perché è già così? ✓\nseconda riga"
     const packed = PackClipboardText(content) else problem { panic(problem) }
     const unpacked = UnpackClipboardText(packed) else problem { panic(problem) }
-    const back = unpacked else { return expect(false) }
+    const back = unpacked else { panic("nothing came back") }
     expect(back == content)
     const plain = sharinghost.ZlibUnpack(bytesOf(packed), 1024) else problem { panic(problem) }
     const raw = octetsOf(plain)

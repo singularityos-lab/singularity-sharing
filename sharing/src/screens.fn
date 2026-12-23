@@ -14,7 +14,7 @@ import texts
 fn allScreens() String { "all" }
 
 /// A screen as the settings and the consent dialog show it.
-struct ScreenInfo {
+struct ScreenInfo implements col.Cloner<ScreenInfo> {
     Id String
     Label String
     X i32
