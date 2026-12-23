@@ -8,10 +8,9 @@ Sharing service for the [Singularity Desktop Environment](https://github.com/sin
 
 ## Requirements
 
-- [Meson](https://mesonbuild.com/) ≥ 1.0
-- [Vala](https://vala.dev/) compiler
-- libgee-0.8, json-glib-1.0, libsoup-3.0, libsecret-1
-- [libsingularity](https://github.com/singularityos-lab/libsingularity)
+- [Meson](https://mesonbuild.com/) >= 0.59
+- The Foundation compiler (`foundationc`)
+- [libsinty](https://github.com/singularityos-lab/libsinty) and [sit](https://github.com/singularityos-lab/sit), next to this repository in `libsinty-own`
 
 ## Build & Install
 
@@ -20,6 +19,9 @@ meson setup build
 meson compile -C build
 meson install -C build
 ```
+
+`-Dfoundation_binary=PATH` installs a program that was built before.
+`-Dlegacy_vala=true` builds the former Vala implementation in `legacy/`.
 
 ## License
 

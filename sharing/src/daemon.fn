@@ -26,15 +26,19 @@ struct daemonState {
     status i32
 }
 
+struct daemonSlot {
+    held Option<daemonState>
+}
+
 @threadlocal
-var daemon Option<daemonState> = .None
+var daemon daemonSlot = daemonSlot { held = .None }
 
 fn changeDaemon(apply fn(&daemonState) void) void {
-    daemon.Edit(fn(&held Option<daemonState>) void capture(apply) {
-        const found = replace held with .None else { return }
+    daemon.Edit(fn(&slot daemonSlot) void capture(apply) {
+        const found = replace slot.held with .None else { return }
         var state = found
         apply(&state)
-        held = .Some(state)
+        slot.held = .Some(state)
     })
 }
 
@@ -112,15 +116,15 @@ fn startFiles(files FileBackend, folders texts.List, readOnly bool, port u32, ad
         None: .Ok
         Samba: StartSamba(sambaCommand(), folders, readOnly)
         WebDav: {
-            var started Result<void, String> = .Ok
-            if WebDavPort() == 0 || WebDavPort() != port {
-                var password = ""
-                changeDaemon(fn(&state daemonState) void capture(&password) { password = text.Copy(state.filesPassword) })
-                const identity = LoadIdentity() else problem { return .Err(problem) }
-                started = StartWebDav($identity, folders, password, port, address)
-            } else {
+            if WebDavPort() != 0 && WebDavPort() == port {
                 SetWebDavFolders(folders)
+                SetWebDavReadOnly(readOnly)
+                return .Ok
             }
+            var password = ""
+            changeDaemon(fn(&state daemonState) void capture(&password) { password = text.Copy(state.filesPassword) })
+            const identity = LoadIdentity() else problem { return .Err(problem) }
+            const started = StartWebDav($identity, folders, password, port, address)
             SetWebDavReadOnly(readOnly)
             started
         }
@@ -349,14 +353,15 @@ fn runeCount(value String) i32 {
     var count = 0
     var at u64 = 0
     while at < text.ByteLen(value) {
-        at += texts.RuneAt(value, at).Width
+        const width = texts.RuneAt(value, at).Width
+        at += width
         count += 1
     }
     count
 }
 
 fn acceptConnection(call sinty.Invocation, parameters sinty.Variant) void {
-    const place = parameters.At(0).Int()
+    const place = parameters.At(0).Handle()
     const fd = sinty.TakeCallDescriptor(place)
     if !SharingSettings().GetBoolean("remote-desktop-enabled") || !RemoteAvailable() {
         if fd >= 0 { linux.CloseDescriptor(fd) }
@@ -407,7 +412,7 @@ fn RunDaemon() i32 {
         config = config media = media fingerprint = fingerprint files = files fileProblem = "" fileActive = false filesPassword = ""
         hasRemotePassword = false telling = false quit = false status = 0
     })
-    daemon.Edit(fn(&held Option<daemonState>) void capture(&pending) { held = replace pending with .None })
+    daemon.Edit(fn(&slot daemonSlot) void capture(&pending) { slot.held = replace pending with .None })
     PrepareRemoteDesktop($identity)
     PrepareAnnouncements(announcer, fn() void { tellChanged() })
     OnSessionsChanged(fn() void { tellChanged() })

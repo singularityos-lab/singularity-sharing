@@ -251,10 +251,10 @@ fn keepFrame(&state feedState, frame sharinghost.Frame, damage col.Vec<i32>, res
         const target = pointerCast<*u8>(memory)
         var index = 0
         while index + 3 < damage.Len() {
-            const x = larger(col.At(damage, index), 0)
-            const y = larger(col.At(damage, index + 1), 0)
-            const right = smaller(col.At(damage, index) + col.At(damage, index + 2), frame.Width)
-            const bottom = smaller(col.At(damage, index + 1) + col.At(damage, index + 3), frame.Height)
+            const x = larger(damageAt(damage, index), 0)
+            const y = larger(damageAt(damage, index + 1), 0)
+            const right = smaller(damageAt(damage, index) + damageAt(damage, index + 2), frame.Width)
+            const bottom = smaller(damageAt(damage, index + 1) + damageAt(damage, index + 3), frame.Height)
             index += 4
             if right <= x { continue }
             const length = usize.From((right - x) * 4) else { continue }
@@ -287,4 +287,10 @@ fn OpenScreenFeed(display sharinghost.Display, output String) Option<ScreenFeed>
     }
     feed.change(fn(&state feedState) void capture(capturing) { state.grabber = .Some(capturing) })
     .Some(feed)
+}
+
+fn damageAt(damage col.Vec<i32>, index i32) i32 {
+    var found = 0
+    damage.Visit(index, fn(value i32) void capture(&found) { found = value })
+    found
 }

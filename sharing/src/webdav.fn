@@ -27,15 +27,19 @@ struct davState {
     uploads col.Map<uploadState>
 }
 
+struct davSlot {
+    held Option<davState>
+}
+
 @threadlocal
-var dav Option<davState> = .None
+var dav davSlot = davSlot { held = .None }
 
 fn changeDav(apply fn(&davState) void) void {
-    dav.Edit(fn(&held Option<davState>) void capture(apply) {
-        const found = replace held with .None else { return }
+    dav.Edit(fn(&slot davSlot) void capture(apply) {
+        const found = replace slot.held with .None else { return }
         var state = found
         apply(&state)
-        held = .Some(state)
+        slot.held = .Some(state)
     })
 }
 
@@ -48,7 +52,7 @@ fn StartWebDav($identity own sharinghost.Credentials, folders texts.List, passwo
         uploads = col.NewMap<uploadState>()
     }
     var pending Option<davState> = .Some(fresh)
-    dav.Edit(fn(&held Option<davState>) void capture(&pending) { held = replace pending with .None })
+    dav.Edit(fn(&slot davSlot) void capture(&pending) { slot.held = replace pending with .None })
     server.SetAuthorization("Singularity File Sharing", fn(exchange sharinghost.Exchange) bool { davAllowed(exchange) })
     server.OnStarted(fn(exchange sharinghost.Exchange) void { beginUpload(exchange) })
     server.OnRequest(fn(exchange sharinghost.Exchange) void { answerDav(exchange) })
@@ -67,7 +71,7 @@ fn StartWebDav($identity own sharinghost.Credentials, folders texts.List, passwo
 
 /// Stops sharing.
 fn StopWebDav() void {
-    const held = dav.Edit(fn(&held Option<davState>) Option<davState> { replace held with .None })
+    const held = dav.Edit(fn(&slot davSlot) Option<davState> { replace slot.held with .None })
     const state = held else { return }
     state.server.Close()
     state.uploads.Each(fn(key String, upload uploadState) void {

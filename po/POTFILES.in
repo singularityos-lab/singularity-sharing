@@ -1,6 +1,7 @@
-src/consent.vala
-src/daemon.vala
-src/remote_desktop.vala
-src/secrets.vala
-src/services.vala
-src/screens.vala
+sharing/src/config.fn
+sharing/src/consent.fn
+sharing/src/daemon.fn
+sharing/src/remote_desktop.fn
+sharing/src/screens.fn
+sharing/src/secrets.fn
+sharing/src/services.fn

@@ -31,7 +31,7 @@ struct sessionState {
     reader Option<fibers.Fiber>
     flusher Option<fibers.Fiber>
     armed bool
-    encoder own sharinghost.Encoder
+    encoder sharinghost.Encoder
     format sharinghost.PixelFormat
     desktopSize bool
     wanted bool
@@ -345,7 +345,7 @@ struct RfbConnection {
                 return .Err(self.fail("Another connection is waiting for an answer. Try again later."))
             }
             if !answer.Allowed { return .Err(self.fail("The person at the computer did not allow the connection.")) }
-            const screen = ResolveScreen(if answer.Screen != "" { answer.Screen } else { standard })
+            const screen = ResolveScreen(if answer.Screen != "" { text.Copy(answer.Screen) } else { text.Copy(standard) })
             const control = answer.Control
             const clipboard = answer.Clipboard
             self.change(fn(&state sessionState) void capture(screen, control, clipboard) {
@@ -456,7 +456,8 @@ struct RfbConnection {
         const head = self.take(7) else problem { return .Err(problem) }
         const length = Get32(head, 3)
         if length >= 2147483648 {
-            const size = 4294967296 - u64.From(length)
+            const whole u64 = 4294967296
+            const size = whole - u64.From(length)
             if size < 4 || size > u64.From(maxCutText()) { return .Err("clipboard message too long") }
             const room = i32.From(size) else { 0 }
             const payload = self.take(room) else problem { return .Err(problem) }
@@ -594,7 +595,7 @@ struct RfbConnection {
             } else {
                 var index = 0
                 while index + 3 < damage.Len() {
-                    tiles.Mark(col.At(damage, index), col.At(damage, index + 1), col.At(damage, index + 2), col.At(damage, index + 3))
+                    tiles.Mark(damageAt(damage, index), damageAt(damage, index + 1), damageAt(damage, index + 2), damageAt(damage, index + 3))
                     index += 4
                 }
             }
@@ -663,7 +664,7 @@ struct RfbConnection {
     }
 
     /// Keeps the running question, which ends when the viewer goes away.
-    fn KeepQuestion(self, process Option<sinty.CommandProcess>) void {
+    fn KeepQuestion(self, $process Option<sinty.CommandProcess>) void {
         var pending = process
         self.change(fn(&state sessionState) void capture(&pending) { state.question = replace pending with .None })
     }

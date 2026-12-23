@@ -174,7 +174,7 @@ fn ActiveSessions() col.Vec<SessionInfo> {
     OpenSessions().Each(fn(index i32, session RfbConnection) void capture(&list) {
         discard index
         const info = session.Info()
-        if info.Active { list.Push(info) }
+        if info.Active { list.Push($info) }
     })
     list
 }
@@ -329,7 +329,8 @@ fn RequestConsent(session RfbConnection) Option<ConsentAnswer> {
         idle
     })
     if !free { return .None }
-    const peer = session.Info().Peer
+    const known = session.Info()
+    const peer = text.Copy(known.Peer)
     const answer = AskConsent(session, peer, DefaultControl(), true, RemoteScreens(), ResolveScreen(DefaultScreen()))
     const until = gio.GetMonotonicTime() + denyCooldownSeconds() * 1000000
     const allowed = answer.Allowed
@@ -447,7 +448,8 @@ fn clipboardChanged(fromHere bool) void {
     })
     if !wanted { return }
     remote.Edit(fn(&state remoteState) void capture(mime) { state.mime = text.Copy(mime) })
-    fibers.Start(fn() void capture(display, mime) { readClipboard(display, mime) })
+    const wantedType = text.Copy(mime)
+    fibers.Start(fn() void capture($display, $wantedType) { readClipboard(display, wantedType) })
 }
 
 fn readClipboard(display sharinghost.Display, mime String) void {

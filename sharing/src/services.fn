@@ -9,8 +9,12 @@ import std.format
 import std.text
 import texts
 
+struct shareNames {
+    names texts.List
+}
+
 @threadlocal
-var sambaShares texts.List = texts.NewList()
+var sambaShares shareNames = shareNames { names = texts.NewList() }
 
 fn sambaWords(program String, words texts.List) own collections.List<String> {
     var argv = collections.NewList<String>()
@@ -28,7 +32,7 @@ fn SambaAvailable(command String) bool {
     const program = FindProgram(command)
     if program == "" { return false }
     var argv = texts.NewList()
-    argv.Append(program)
+    argv.Append($program)
     argv.Append("usershare")
     argv.Append("info")
     const result = sinty.RunCommand(argv, sinty.CommandFlagsQuiet()) else { return false }
@@ -45,7 +49,7 @@ fn SambaShareName(folder String) String {
         const letter = texts.Slice(base, at, at + rune.Width)
         at += rune.Width
         const code = u32.From(rune.Code) else { 0 }
-        if gio.UnicharIsalnum(code) || letter == "-" || letter == "_" { name += letter }
+        if texts.IsAlphanumeric(u64.From(code)) || letter == "-" || letter == "_" { name += letter }
         if letter == " " { name += "_" }
     }
     if name == "" { return "Folder" }
@@ -66,13 +70,13 @@ fn StartSamba(command String, folders texts.List, readOnly bool) Result<void, St
         words.Append("usershare")
         words.Append("add")
         words.Append(text.Copy(name))
-        words.Append(folder)
+        words.Append($folder)
         words.Append(tr("Shared from Singularity"))
         words.Append(if readOnly { "Everyone:R" } else { "Everyone:F" })
         words.Append("guest_ok=n")
         const outcome = runSamba(program, words)
         if outcome != "" { return .Err(outcome) }
-        sambaShares.Edit(fn(&created texts.List) void capture(name) { created.Append(text.Copy(name)) })
+        sambaShares.Edit(fn(&created shareNames) void capture(name) { created.names.Append(text.Copy(name)) })
     }
     .Ok
 }
@@ -92,7 +96,7 @@ fn runSamba(program String, words texts.List) String {
 /// Stops sharing with Samba.
 fn StopSamba(command String) void {
     const program = FindProgram(command)
-    const created = sambaShares.Edit(fn(&held texts.List) texts.List { replace held with texts.NewList() })
+    const created = sambaShares.Edit(fn(&held shareNames) texts.List { replace held.names with texts.NewList() })
     if program == "" { return }
     var index = 0
     while index < created.Len() {
@@ -132,7 +136,7 @@ methods FileBackend {
                 if port == 0 { "" } else { "davs://" + HostName() + ".local:" + format.U32(port) + "/" }
             }
             Samba: {
-                const shared = sambaShares.With(fn(created texts.List) bool { created.Len() > 0 })
+                const shared = sambaShares.With(fn(created shareNames) bool { created.names.Len() > 0 })
                 if shared { "smb://" + HostName() + ".local/" } else { "" }
             }
         }
