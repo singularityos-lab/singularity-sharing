@@ -472,7 +472,7 @@ fn readClipboard(display sharinghost.Display, mime String) void {
     if failed { return }
     const current = remote.With(fn(state remoteState) bool capture(mime) { text.Equal(state.mime, mime) })
     if !current { return }
-    const content = bytesOf(data).Text() else { return }
+    const content = PlainText(data) else { return }
     OpenSessions().Each(fn(index i32, session RfbConnection) void capture(content) {
         discard index
         session.SendCutText(content)

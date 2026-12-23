@@ -306,11 +306,10 @@ fn StopAnnouncements() void {
         kinds
     })
     updatePoll(false)
-    fibers.Start(fn() void capture($running) {
-        var index = 0
-        while index < running.Len() {
-            withdrawService(running.At(index))
-            index += 1
-        }
-    })
+    var index = 0
+    while index < running.Len() {
+        const kind = running.At(index)
+        fibers.Start(fn() void capture($kind) { withdrawService(kind) })
+        index += 1
+    }
 }

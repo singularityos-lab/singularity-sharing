@@ -75,21 +75,23 @@ fn StartSamba(command String, folders texts.List, readOnly bool) Result<void, St
         words.Append(if readOnly { "Everyone:R" } else { "Everyone:F" })
         words.Append("guest_ok=n")
         const outcome = runSamba(program, words)
-        if outcome != "" { return .Err(outcome) }
+        match outcome {
+            Some(problem): { return .Err(problem) }
+            None: {}
+        }
         sambaShares.Edit(fn(&created shareNames) void capture(name) { created.names.Append(text.Copy(name)) })
     }
     .Ok
 }
 
-/// Runs the Samba tool in a worker and returns what it complained about; empty when it worked.
-fn runSamba(program String, words texts.List) String {
+/// Runs the Samba tool in a worker and returns what it complained about; nothing when it worked.
+fn runSamba(program String, words texts.List) Option<String> {
     var argv = words.Copy()
     argv = argv.WithAt(0, text.Copy(program))
-    fibers.InWorker<String>(fn() String capture($argv) {
-        const result = sinty.RunCommand(argv, sinty.CommandFlagsCapture()) else problem { return problem }
-        if result.Succeeded { return "" }
-        const said = texts.TrimSpace(result.ErrorOutput)
-        if said == "" { "net" } else { said }
+    fibers.InWorker<Option<String>>(fn() Option<String> capture($argv) {
+        const result = sinty.RunCommand(argv, sinty.CommandFlagsCapture()) else problem { return .Some(problem) }
+        if result.Succeeded { return .None }
+        .Some(texts.TrimSpace(result.ErrorOutput))
     })
 }
 

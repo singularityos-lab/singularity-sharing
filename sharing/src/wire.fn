@@ -105,10 +105,16 @@ fn bytesOf(buffer num.Octets) own bytes.Bytes {
 
 /// Reads bytes as text up to the first zero.
 fn TextOf(data num.Octets) String {
+    const plain = PlainText(data) else { return "" }
+    plain
+}
+
+/// Reads bytes as text up to the first zero; nothing when they are not text.
+fn PlainText(data num.Octets) Option<String> {
     var end = 0
     while end < data.Len() && data.At(end) != 0 { end += 1 }
-    const plain = bytesOf(data.Slice(0, end)).Text() else { return "" }
-    plain
+    const plain = bytesOf(data.Slice(0, end)).Text() else { return .None }
+    .Some(plain)
 }
 
 /// Reads text of one byte for each character.

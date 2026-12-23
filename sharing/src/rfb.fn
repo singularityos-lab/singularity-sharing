@@ -310,7 +310,8 @@ struct RfbConnection {
             if userSize > 1024 || passwordSize > 1024 { return .Err("credentials too long") }
             const user = self.take(sizeOfField(userSize)) else problem { return .Err(problem) }
             const password = self.take(sizeOfField(passwordSize)) else problem { return .Err(problem) }
-            trusted = CheckPassword(TextOf(user), TextOf(password))
+            const damaged = user.Len() > 0 && user.At(0) != 0 && TextOf(user) == ""
+            trusted = !damaged && CheckPassword(TextOf(user), TextOf(password))
         }
         const agreed = self.agree(trusted) else problem { return .Err(problem) }
         discard agreed
