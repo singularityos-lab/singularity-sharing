@@ -1,0 +1,137 @@
+package main
+
+import sinty
+import sinty.fibers
+import sinty.numeric as num
+import sinty.sharinghost
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+test "a pixel format is refused when it cannot be made" {
+    expect(ParsePixelFormat(Octets([16, 16, 0, 0, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0])).IsNone())
+    expect(ParsePixelFormat(Octets([24, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0])).IsNone())
+    const parsed = ParsePixelFormat(Octets([16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0])) else { return expect(false) }
+    expect(parsed.BitsPerPixel == 16 && parsed.GreenMax == 63 && parsed.RedShift == 11)
+}
+
+test "old text of one byte for each character is converted" {
+    expect(Latin1ToUtf8(Octets([99, 97, 102, 233])) == "café")
+    const latin = Utf8ToLatin1("café ✓\r\n")
+    expect(latin.Len() == 7 && latin.At(3) == 233 && latin.At(5) == 63 && latin.At(6) == 10)
+    expect(TextOf(Octets([82, 70, 66])) == "RFB")
+    expect(ButtonCode(0) == 272 && ButtonCode(2) == 273 && ButtonCode(4) == 0)
+}
+
+test "clipboard text survives being packed" {
+    const content = "Perché è già così? ✓\nseconda riga"
+    const packed = PackClipboardText(content) else problem { panic(problem) }
+    const unpacked = UnpackClipboardText(packed) else problem { panic(problem) }
+    const back = unpacked else { return expect(false) }
+    expect(back == content)
+    const plain = sharinghost.ZlibUnpack(bytesOf(packed), 1024) else problem { panic(problem) }
+    const raw = octetsOf(plain)
+    const length = i32.From(Get32(raw, 0)) else { -1 }
+    expect(length == raw.Len() - 4)
+    expect(raw.At(raw.Len() - 1) == 0)
+    expect(text.Contains(TextOf(raw.Slice(4, raw.Len() - 4)), "\r\nseconda"))
+}
+
+test "shares, media settings and secrets" {
+    expect(SambaShareName("/home/a/My Files!") == "My_Files")
+    expect(SambaShareName("/") == "Folder")
+    var folders = texts.NewList()
+    folders.Append("/m")
+    folders.Append("/p")
+    const settings = sharinghost.MediaServerConfig(folders, "Name")
+    expect(text.Contains(settings, "uris=/m;/p") && text.Contains(settings, "[MediaExport]\nenabled=true"))
+    expect(EqualSecrets("secret", "secret"))
+    expect(!EqualSecrets("secret", "secreT"))
+    expect(!EqualSecrets("secret", "secret1"))
+}
+
+fn testFolder() String {
+    const base = if gio.Getenv("TMPDIR") == "" { "." } else { gio.Getenv("TMPDIR") }
+    gio.BuildFilename(base, "dav-" + gio.UuidStringRandom())
+}
+
+/// Uploads data to the server of this test and returns the code it answers.
+fn upload(port u32, path String, data num.Octets, withPassword bool) i32 {
+    var head = "PUT " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: " + format.I32(data.Len()) + "\r\n"
+    if withPassword { head += "Authorization: Basic " + sinty.Base64Encode(gio.GetUserName() + ":pw") + "\r\n" }
+    var message = num.NewOctets(0)
+    message.AppendText(head + "\r\n")
+    message.AppendRange(data, 0, data.Len())
+    const request = bytesOf(message)
+    const target = u16.From(port) else { return 0 }
+    const reply = fibers.InWorker<Result<String, String>>(fn() Result<String, String> capture($request, target) {
+        const said = sinty.ExchangeOverSocket("127.0.0.1", target, true, true, request, 65536, 30) else problem { return .Err(problem) }
+        .Ok(texts.MadeValid(said))
+    })
+    const answer = reply else problem { panic(problem) }
+    leadingNumber(texts.Slice(answer, 9, 12))
+}
+
+fn fileOctets(path String) num.Octets {
+    const data = gio.FileGetContents(path) else problem { panic(problem.Message) }
+    octetsOf(data)
+}
+
+fn sameOctets(left num.Octets, right num.Octets) bool {
+    if left.Len() != right.Len() return false
+    var index = 0
+    while index < left.Len() {
+        if left.At(index) != right.At(index) return false
+        index += 1
+    }
+    true
+}
+
+fn exerciseUploads() void {
+    const root = testFolder()
+    const box = gio.BuildFilename(root, "box")
+    discard gio.MkdirWithParents(box, 448)
+    const cert = gio.BuildFilename(root, "tls.crt")
+    const key = gio.BuildFilename(root, "tls.key")
+    sharinghost.GenerateCertificate(cert, key, "localhost") else problem { panic(problem) }
+    const identity = sharinghost.LoadCredentials(cert, key) else problem { panic(problem) }
+    expect(text.ByteLen(identity.Fingerprint) == 95)
+    var folders = texts.NewList()
+    folders.Append(text.Copy(box))
+    StartWebDav($identity, folders, "pw", 0, "127.0.0.1") else problem { panic(problem) }
+    SetWebDavReadOnly(false)
+
+    var data = num.NewOctets(3145745)
+    var index = 0
+    while index < data.Len() {
+        data.Set(index, (index * 31 + 7) & 255)
+        index += 1
+    }
+    const port = WebDavPort()
+    const small = data.Slice(0, 100)
+    const big = gio.BuildFilename(box, "big.bin")
+    expect(upload(port, "/box/big.bin", data, true) == 201)
+    expect(sameOctets(fileOctets(big), data))
+    expect(upload(port, "/box/big.bin", small, true) == 204)
+    expect(fileOctets(big).Len() == 100)
+    expect(upload(port, "/box/stolen.bin", small, false) == 401)
+    expect(!gio.FileTest(gio.BuildFilename(box, "stolen.bin"), gio.FileTestExists()))
+    const names = namesIn(box) else { panic("the folder cannot be read") }
+    expect(names.Len() == 1)
+    StopWebDav()
+    discard deleteTree(root)
+}
+
+@threadlocal
+var uploadsDone bool = false
+
+test "files are uploaded over WebDAV, whole and only with the password" {
+    fibers.Start(fn() void {
+        exerciseUploads()
+        uploadsDone.Edit(fn(&done bool) void { done = true })
+    })
+    while !uploadsDone.With(fn(done bool) bool { done }) { discard sit.Iterate(true) }
+}
