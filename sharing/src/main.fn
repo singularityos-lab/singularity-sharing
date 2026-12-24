@@ -1,8 +1,11 @@
 package main
 
 import sinty.i18n
+import sit
 
 fn main() i32 {
     discard i18n.SetLocaleCategory(.All, "")
-    RunDaemon()
+    const status = RunDaemon()
+    sit.EndProcess(status)
+    status
 }

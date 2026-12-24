@@ -448,6 +448,7 @@ fn RunDaemon() i32 {
         quitDaemon(0)
         false
     })
+    sinty.WatchContext()
     while !quitting() { discard sit.Iterate(true) }
     discard exported
     StopAnnouncements()
