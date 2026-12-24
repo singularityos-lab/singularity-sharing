@@ -104,3 +104,7 @@ configure_file(
 )
 install_data('data/dev.sinty.sharing.gschema.xml',
   install_dir: get_option('datadir') / 'glib-2.0' / 'schemas')
+
+install_subdir('guide/C',
+  install_dir: get_option('datadir') / 'singularity' / 'help'
+)
