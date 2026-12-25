@@ -69,6 +69,7 @@ if get_option('legacy_vala')
   test('sharing', sharing_test, env: ['GSETTINGS_BACKEND=memory', 'XDG_DATA_HOME=' + meson.current_build_dir() / 'test-data'])
 elif foundation_binary == ''
   foundationc = find_program('foundationc')
+  run_command('foundation', 'package', 'prepare', meson.current_source_dir() / 'sharing', check: true)
   custom_target('singularity-sharing',
     output: 'singularity-sharing',
     command: [foundationc, 'build', meson.current_source_dir() / 'sharing',
