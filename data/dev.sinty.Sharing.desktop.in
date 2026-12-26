@@ -3,4 +3,5 @@ Type=Application
 Name=Sharing
 Exec=@libexecdir@/singularity-sharing
 NoDisplay=true
+OnlyShowIn=Singularity;
 X-GNOME-Autostart-Phase=Applications
