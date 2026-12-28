@@ -71,7 +71,7 @@ fn StartSamba(command String, folders texts.List, readOnly bool) Result<void, St
         words.Append("add")
         words.Append(text.Copy(name))
         words.Append($folder)
-        words.Append(tr("Shared from Singularity"))
+        words.Append(tr("Shared from Sinty"))
         words.Append(if readOnly { "Everyone:R" } else { "Everyone:F" })
         words.Append("guest_ok=n")
         const outcome = runSamba(program, words)
