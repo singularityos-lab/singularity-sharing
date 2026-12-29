@@ -53,7 +53,7 @@ fn StartWebDav($identity own sharinghost.Credentials, folders texts.List, passwo
     }
     var pending Option<davState> = .Some(fresh)
     dav.Edit(fn(&slot davSlot) void capture(&pending) { slot.held = replace pending with .None })
-    server.SetAuthorization("Singularity File Sharing", fn(exchange sharinghost.Exchange) bool { davAllowed(exchange) })
+    server.SetAuthorization("Sinty File Sharing", fn(exchange sharinghost.Exchange) bool { davAllowed(exchange) })
     server.OnStarted(fn(exchange sharinghost.Exchange) void { beginUpload(exchange) })
     server.OnRequest(fn(exchange sharinghost.Exchange) void { answerDav(exchange) })
     server.OnFinished(fn(exchange sharinghost.Exchange) void { endUpload(exchange) })
