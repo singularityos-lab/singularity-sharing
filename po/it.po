@@ -1,0 +1,81 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-sharing\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%s on %s"
+msgstr "%s: %s"
+
+#, c-format
+msgid "%s, scale %s"
+msgstr "%s, scala %s"
+
+#, c-format
+msgid "A computer at %s wants to connect with Remote Desktop."
+msgstr "Un computer all'indirizzo %s vuole connettersi con Desktop remoto."
+
+msgid "All Screens"
+msgstr "Tutti gli schermi"
+
+msgid "Allow"
+msgstr "Consenti"
+
+msgid "Allow Control"
+msgstr "Consenti il controllo"
+
+#, c-format
+msgid "Cannot listen on port %u: %s"
+msgstr "Impossibile mettersi in ascolto sulla porta %u: %s"
+
+msgid "Copy and paste between both computers"
+msgstr "Copia e incolla tra i due computer"
+
+msgid "Deny"
+msgstr "Nega"
+
+msgid "Every screen, arranged as in Displays"
+msgstr "Tutti gli schermi, disposti come in Schermi"
+
+msgid "File Sharing password"
+msgstr "Password di Condivisione file"
+
+msgid "Remote Desktop"
+msgstr "Desktop remoto"
+
+msgid "Remote Desktop password"
+msgstr "Password di Desktop remoto"
+
+msgid "Samba is not installed."
+msgstr "Samba non è installato."
+
+msgid "Screen"
+msgstr "Schermo"
+
+msgid "Share Clipboard"
+msgstr "Condividi appunti"
+
+msgid "Share This Screen?"
+msgstr "Condividere questo schermo?"
+
+msgid "Shared from Sinty"
+msgstr "Condiviso da Sinty"
+
+msgid "Stop sharing from the top bar."
+msgstr "Interrompi la condivisione dalla barra superiore."
+
+msgid "This compositor cannot share its screen."
+msgstr "Questo compositor non può condividere il suo schermo."
+
+msgid "Use at least 6 characters."
+msgstr "Usa almeno 6 caratteri."
+
+msgid "Use the mouse and keyboard of this computer"
+msgstr "Usa il mouse e la tastiera di questo computer"
+
+msgid "a relayed connection"
+msgstr "una connessione tramite relay"

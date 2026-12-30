@@ -1,6 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Sharing
+Name[es]=Uso compartido
+Name[it]=Condivisione
 Exec=@libexecdir@/singularity-sharing
 NoDisplay=true
 OnlyShowIn=Singularity;

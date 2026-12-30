@@ -4,7 +4,7 @@ import sinty.i18n
 import sit
 
 fn main() i32 {
-    discard i18n.SetLocaleCategory(.All, "")
+    i18n.SetLocale("singularity-sharing", i18n.ProgramLocaleDirectory())
     const status = RunDaemon()
     sit.EndProcess(status)
     status
